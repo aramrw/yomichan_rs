@@ -50,9 +50,9 @@
 //! ]).unwrap();
 //! ```
 
-#[cfg(feature = "anki")]
-use crate::database::dictionary_database::DictionaryDatabase;
 use crate::{
+    anki::glossary_html::format_glossary_html_with_styles,
+    database::DictionaryService,
     settings::core::{
         AnkiFields, AnkiFieldsError, AnkiOptions, AnkiTermFieldType, DecksMap, FieldIndex,
         NoteModelsMap, ProfileError, ProfileResult, YomichanOptions,
@@ -70,6 +70,7 @@ use getset::Getters;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // Important !: ONLY EVER USE parking_lot pointers!
 
@@ -103,12 +104,24 @@ pub enum DisplayAnkiError {
     Custom(String),
 }
 
-#[derive(Clone, Getters, Debug)]
+#[derive(Clone, Getters)]
 #[getset(get = "pub")]
 pub struct DisplayAnki {
     client: Ptr<AnkiClient>,
     /// a [Ptr] to the global options
     options: Ptr<YomichanOptions>,
+    #[getset(skip)]
+    db: Option<Arc<dyn DictionaryService>>,
+}
+
+impl std::fmt::Debug for DisplayAnki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayAnki")
+            .field("client", &self.client)
+            .field("options", &self.options)
+            .field("has_db", &self.db.is_some())
+            .finish()
+    }
 }
 
 /// Scheduling-derived vocabulary knowledge state for a lemma in Anki.
@@ -220,19 +233,64 @@ pub(crate) fn apply_updated_anki_maps(
 impl DisplayAnki {
     pub fn new_auto(port: &str, options: Ptr<YomichanOptions>) -> AnkiResult<Self> {
         let client = AnkiClient::new_port(port)?.into();
-        let res = Self { client, options };
+        let res = Self {
+            client,
+            options,
+            db: None,
+        };
         Ok(res)
     }
     pub fn new_sync(port: &str, version: u8, options: Ptr<YomichanOptions>) -> Self {
         Self {
             client: AnkiClient::new_port_version(port, version).into(),
             options,
+            db: None,
         }
     }
     pub fn default_latest(options: Ptr<YomichanOptions>) -> Self {
         Self {
             client: AnkiClient::default().into(),
             options,
+            db: None,
+        }
+    }
+
+    pub fn default_latest_with_db(
+        options: Ptr<YomichanOptions>,
+        db: Arc<dyn DictionaryService>,
+    ) -> Self {
+        Self {
+            client: AnkiClient::default().into(),
+            options,
+            db: Some(db),
+        }
+    }
+
+    /// Loads per-dictionary raw `styles.css` from the backing dictionary database, if attached.
+    pub fn load_dictionary_styles(&self) -> HashMap<String, String> {
+        let Some(db) = &self.db else {
+            return HashMap::new();
+        };
+        db.get_dictionary_summaries()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !s.styles.trim().is_empty())
+            .map(|s| (s.title, s.styles))
+            .collect()
+    }
+
+    /// Formats all definitions of an entry using dictionary styles from the attached database.
+    pub fn format_entry_definitions(
+        &self,
+        entry: &TermDictionaryEntry,
+        format: DefinitionFormat,
+    ) -> String {
+        match format {
+            DefinitionFormat::Html => {
+                let styles = self.load_dictionary_styles();
+                format_definitions_with_styles(entry, format, &styles)
+            }
+            DefinitionFormat::PlainText => format_definitions(entry, format),
         }
     }
 
@@ -739,7 +797,7 @@ impl DisplayAnki {
                 AnkiTermFieldType::Definition(field_name) => {
                     let value = match &opts.definition_override {
                         Some(custom) => custom.clone(),
-                        None => format_definitions(entry, opts.definition_format),
+                        None => self.format_entry_definitions(entry, opts.definition_format),
                     };
                     note_builder.field(field_name, &value);
                 }
@@ -1139,14 +1197,18 @@ fn format_headword_readings(entry: &TermDictionaryEntry) -> String {
 
 /// Formats all definitions of a [`TermDictionaryEntry`] as HTML or plain text.
 pub fn format_definitions(entry: &TermDictionaryEntry, format: DefinitionFormat) -> String {
+    format_definitions_with_styles(entry, format, &HashMap::new())
+}
+
+/// Formats all definitions of a [`TermDictionaryEntry`] as Yomitan-wrapped HTML (with scoped
+/// per-dictionary `<style>` tags from `styles_by_dict`) or as plain text.
+pub fn format_definitions_with_styles(
+    entry: &TermDictionaryEntry,
+    format: DefinitionFormat,
+    styles_by_dict: &HashMap<String, String>,
+) -> String {
     match format {
-        DefinitionFormat::Html => entry
-            .definitions
-            .iter()
-            .flat_map(|def| def.html_entries())
-            .filter(|html| !html.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("<br>"),
+        DefinitionFormat::Html => format_glossary_html_with_styles(entry, styles_by_dict),
         DefinitionFormat::PlainText => entry
             .definitions
             .iter()
@@ -1412,7 +1474,7 @@ mod displayanki {
         assert_eq!(html_json["fields"]["wordDictionaryForm"], "aufspüren");
         assert_eq!(
             html_json["fields"]["definition"],
-            "<ol><li>to track down, trace</li></ol>"
+            "<div style=\"text-align: left;\" class=\"yomitan-glossary\"><div data-dictionary=\"wty-de-en\"><span><ol><li>to track down, trace</li></ol></span></div></div>"
         );
         assert_eq!(
             html_json["fields"]["frequency"],

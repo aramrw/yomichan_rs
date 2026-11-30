@@ -71,7 +71,10 @@ impl Backend {
             None => YomichanOptions::new(),
         };
         let options: Ptr<YomichanOptions> = options.into();
-        let anki = Ptr::new(DisplayAnki::default_latest(options.clone()));
+        let anki = Ptr::new(DisplayAnki::default_latest_with_db(
+            options.clone(),
+            db.clone(),
+        ));
         let backend = Self {
             _environment: EnvironmentInfo::default(),
             scanner: TextScanner::new(db.clone()),
@@ -213,6 +216,18 @@ impl Yomichan {
         &self,
     ) -> Result<Vec<DictionarySummary>, Box<DictionaryDatabaseError>> {
         self.db.get_dictionary_summaries()
+    }
+
+    /// Returns a map of dictionary title to raw `styles.css` for all dictionaries with non-empty styles.
+    pub fn dictionary_styles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, Box<DictionaryDatabaseError>> {
+        let summaries = self.db.get_dictionary_summaries()?;
+        Ok(summaries
+            .into_iter()
+            .filter(|s| !s.styles.trim().is_empty())
+            .map(|s| (s.title, s.styles))
+            .collect())
     }
 
     pub fn dictionary_count(&self) -> Result<usize, Box<DictionaryDatabaseError>> {
