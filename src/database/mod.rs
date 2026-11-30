@@ -55,6 +55,14 @@ pub trait DictionaryService: Send + Sync {
         &self,
     ) -> Result<Vec<DictionarySummary>, Box<DictionaryDatabaseError>>;
 
+    /// Removes all records belonging to the named dictionary from the database.
+    fn remove_dictionary_by_name(&self, name: &str) -> Result<(), Box<DictionaryDatabaseError>>;
+
+    /// Returns the count of frequency entries per dictionary for rank normalization.
+    fn frequency_dictionary_stats(
+        &self,
+    ) -> Result<indexmap::IndexMap<String, u32>, Box<DictionaryDatabaseError>>;
+
     /// Performs a bulk lookup of tag metadata for the given queries.
     fn find_tag_meta_bulk(
         &self,

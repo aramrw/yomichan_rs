@@ -16,6 +16,7 @@ use std::sync::Arc;
 use log;
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashMap;
 use std::path::Path;
 
 pub trait DictionarySet: Sync + Send {
@@ -374,35 +375,30 @@ pub struct DictionaryDatabase {
 }
 
 impl DictionaryDatabase {
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref();
-        if path.exists() {
-            if let Ok(conn) = Connection::open(path) {
-                let version_result: Result<i32, _> =
-                    conn.query_row("PRAGMA user_version", [], |row| row.get(0));
-                if version_result.is_err() {
-                    let _ = std::fs::remove_file(path);
-                }
-            } else {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-        let conn = Connection::open(path).expect("Failed to open SQLite database");
-
+    /// Opens an existing SQLite dictionary database or creates a new one at `path`,
+    /// returning an error instead of panicking or deleting an existing file on failure.
+    pub fn try_new(path: impl AsRef<Path>) -> Result<Self, Box<DictionaryDatabaseError>> {
+        let conn = Connection::open(path.as_ref())?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -32000;
+            PRAGMA temp_store = MEMORY;
         ",
-        )
-        .expect("Failed to set PRAGMAs");
+        )?;
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
-        db.setup_tables().expect("Failed to setup tables");
-        db
+        db.setup_tables()?;
+        Ok(db)
+    }
+
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self::try_new(path).expect("Failed to open or initialize SQLite database")
     }
 
     fn setup_tables(&self) -> Result<(), rusqlite::Error> {
@@ -431,6 +427,7 @@ impl DictionaryDatabase {
             CREATE INDEX IF NOT EXISTS idx_terms_expression_reverse ON terms(expression_reverse);
             CREATE INDEX IF NOT EXISTS idx_terms_reading_reverse ON terms(reading_reverse);
             CREATE INDEX IF NOT EXISTS idx_terms_dictionary ON terms(dictionary);
+            CREATE INDEX IF NOT EXISTS idx_terms_sequence_dictionary ON terms(sequence, dictionary);
 
             CREATE TABLE IF NOT EXISTS term_meta (
                 id TEXT PRIMARY KEY,
@@ -459,6 +456,7 @@ impl DictionaryDatabase {
                 data BLOB
             );
             CREATE INDEX IF NOT EXISTS idx_tags_name ON tags(name);
+            CREATE INDEX IF NOT EXISTS idx_tags_name_dictionary ON tags(name, dictionary);
         ",
         )
     }
@@ -479,10 +477,17 @@ impl DictionaryDatabase {
         conn.execute_batch(
             "
             PRAGMA synchronous = NORMAL;
-            PRAGMA temp_store = DEFAULT;
-            PRAGMA cache_size = -2000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -32000;
         ",
         )
+    }
+
+    pub fn get_dictionary_count(&self) -> Result<usize, Box<DictionaryDatabaseError>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM summaries")?;
+        let count: i64 = stmt.query_row([], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn get_dictionary_summaries(
@@ -545,6 +550,27 @@ impl DictionaryDatabase {
         Ok(())
     }
 
+    /// Returns the number of frequency metadata rows per dictionary (used as max-rank scale for normalization).
+    pub fn frequency_dictionary_stats(
+        &self,
+    ) -> Result<IndexMap<String, u32>, Box<DictionaryDatabaseError>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT dictionary, COUNT(*) FROM term_meta WHERE mode = 'freq' GROUP BY dictionary",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let dict: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((dict, count.max(0) as u32))
+        })?;
+        let mut stats = IndexMap::new();
+        for row in rows {
+            let (dict, count) = row?;
+            stats.insert(dict, count);
+        }
+        Ok(stats)
+    }
+
     pub fn find_terms_bulk(
         &self,
         term_list_input: &[impl AsRef<str>],
@@ -577,14 +603,18 @@ impl DictionaryDatabase {
         }
         let conn = self.conn.lock();
         for chunk in processed_term_list.chunks(CHUNKS) {
+            let mut chunk_index: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
+            for (idx, item) in chunk.iter().enumerate() {
+                chunk_index.entry(item.as_str()).or_insert(idx);
+            }
+
             let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let query = format!(
-                "SELECT data, expression, reading FROM terms WHERE ({} IN ({}) OR {} IN ({}))",
+                "SELECT dictionary, expression, reading, data FROM terms WHERE ({} IN ({}) OR {} IN ({}))",
                 actual_column, placeholders, actual_reading_column, placeholders
             );
-            // dbg!(&query, &chunk);
-            let mut stmt = conn.prepare(&query)?;
-            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::new();
+            let mut stmt = conn.prepare_cached(&query)?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 2);
             for term in chunk {
                 params_vec.push(term);
             }
@@ -592,64 +622,95 @@ impl DictionaryDatabase {
                 params_vec.push(term);
             }
             let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
-                let data: Vec<u8> = row.get(0)?;
+                let dict_str = row.get_ref(0)?.as_str()?;
+                if !dictionaries.has(dict_str) {
+                    return Ok(None);
+                }
                 let expression: String = row.get(1)?;
                 let reading: String = row.get(2)?;
-                let (db_model, _) = match decode::<DatabaseTermEntry>(data.clone()) {
-                    Ok(val) => val,
-                    Err(e) => {
-                        println!("DEBUG: Failed to decode expression: {}, reading: {}, data len: {}, data prefix: {:?}", expression, reading, data.len(), &data.get(0..16));
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Blob,
-                            Box::new(e),
-                        ));
-                    }
-                };
-                Ok((db_model, expression, reading))
+                let data: Vec<u8> = row.get(3)?;
+                let data_len = data.len();
+                let (db_model, _) = decode::<DatabaseTermEntry>(data).map_err(|e| {
+                    log::debug!(
+                        "Failed to decode expression: {}, reading: {}, data len: {}",
+                        expression,
+                        reading,
+                        data_len
+                    );
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })?;
+                Ok(Some((db_model, expression, reading)))
             })?;
             for row_result in rows {
-                let (db_model, expression, reading) = row_result?;
-
-                if !dictionaries.has(&db_model.dictionary) {
+                let Some((db_model, expression, reading)) = row_result? else {
                     continue;
-                }
+                };
 
-                for (item_idx, item_to_query) in chunk.iter().enumerate() {
-                    let is_match = match match_type {
-                        TermSourceMatchType::Exact | TermSourceMatchType::Suffix => {
-                            if match_type == TermSourceMatchType::Suffix {
-                                let rev_expr: String = expression.chars().rev().collect();
-                                let rev_read: String = reading.chars().rev().collect();
-                                rev_expr == *item_to_query || rev_read == *item_to_query
-                            } else {
-                                expression == *item_to_query || reading == *item_to_query
+                let matched: Option<(usize, String, usize)> = match match_type {
+                    TermSourceMatchType::Exact => {
+                        let expr_hit = chunk_index.get(expression.as_str()).copied();
+                        let read_hit = chunk_index.get(reading.as_str()).copied();
+                        match (expr_hit, read_hit) {
+                            (Some(ei), Some(ri)) if ei <= ri => Some((ei, expression, 0)),
+                            (Some(_), Some(ri)) => {
+                                let kind = if expression == reading { 0 } else { 1 };
+                                Some((ri, reading, kind))
+                            }
+                            (Some(ei), None) => Some((ei, expression, 0)),
+                            (None, Some(ri)) => Some((ri, reading, 1)),
+                            (None, None) => None,
+                        }
+                    }
+                    TermSourceMatchType::Suffix => {
+                        let rev_expr: String = expression.chars().rev().collect();
+                        let rev_read: String = reading.chars().rev().collect();
+                        let expr_hit = chunk_index.get(rev_expr.as_str()).copied();
+                        let read_hit = chunk_index.get(rev_read.as_str()).copied();
+                        match (expr_hit, read_hit) {
+                            (Some(ei), Some(ri)) if ei <= ri => Some((ei, rev_expr, 0)),
+                            (Some(_), Some(ri)) => {
+                                let kind = if rev_expr == rev_read { 0 } else { 1 };
+                                Some((ri, rev_read, kind))
+                            }
+                            (Some(ei), None) => Some((ei, rev_expr, 0)),
+                            (None, Some(ri)) => Some((ri, rev_read, 1)),
+                            (None, None) => None,
+                        }
+                    }
+                    _ => {
+                        let mut found = None;
+                        for (item_idx, item_to_query) in chunk.iter().enumerate() {
+                            if expression.starts_with(item_to_query)
+                                || reading.starts_with(item_to_query)
+                            {
+                                let index_kind_idx = if expression.contains(item_to_query) {
+                                    0
+                                } else {
+                                    1
+                                };
+                                found = Some((item_idx, item_to_query.clone(), index_kind_idx));
+                                break;
                             }
                         }
-                        _ => {
-                            expression.starts_with(item_to_query)
-                                || reading.starts_with(item_to_query)
-                        }
-                    };
+                        found
+                    }
+                };
 
-                    if is_match {
-                        let mut current_match_type_for_result = match_type;
-                        let index_kind_idx = if expression.contains(item_to_query) {
-                            0
-                        } else {
-                            1
-                        };
-                        let find_data = FindMulitBulkData {
-                            item: FindMultiBulkDataItemType::String(item_to_query.clone()),
-                            item_index: item_idx,
-                            index_index: index_kind_idx,
-                        };
-                        let term_entry = db_model
-                            .into_term_generic(&mut current_match_type_for_result, find_data);
-                        if visited_ids.insert(term_entry.id.clone()) {
-                            all_final_results.push(term_entry);
-                        }
-                        break;
+                if let Some((item_idx, matched_item, index_kind_idx)) = matched {
+                    let mut current_match_type_for_result = match_type;
+                    let find_data = FindMulitBulkData {
+                        item: FindMultiBulkDataItemType::String(matched_item),
+                        item_index: item_idx,
+                        index_index: index_kind_idx,
+                    };
+                    let term_entry =
+                        db_model.into_term_generic(&mut current_match_type_for_result, find_data);
+                    if visited_ids.insert(term_entry.id.clone()) {
+                        all_final_results.push(term_entry);
                     }
                 }
             }
@@ -664,24 +725,28 @@ impl DictionaryDatabase {
     ) -> Result<Vec<TermEntry>, Box<DictionaryDatabaseError>> {
         let mut results = Vec::new();
         let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT data FROM terms WHERE expression = ? AND reading = ?")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT dictionary, data FROM terms WHERE expression = ? AND reading = ?",
+        )?;
         for (idx, req) in term_list.iter().enumerate() {
             let rows = stmt.query_map([&req.term, &req.reading], |row| {
-                let data: Vec<u8> = row.get(0)?;
+                let dict_str = row.get_ref(0)?.as_str()?;
+                if !dictionaries.has(dict_str) {
+                    return Ok(None);
+                }
+                let data: Vec<u8> = row.get(1)?;
                 decode::<DatabaseTermEntry>(data)
-                    .map(|(t, _)| t)
+                    .map(|(t, _)| Some(t))
                     .map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
-                            0,
+                            1,
                             rusqlite::types::Type::Blob,
                             Box::new(e),
                         )
                     })
             })?;
             for row in rows {
-                let entry = row?;
-                if dictionaries.has(&entry.dictionary) {
+                if let Some(entry) = row? {
                     results.push(entry.into_term_entry_specific(
                         TermSourceMatchSource::Term,
                         TermSourceMatchType::Exact,
@@ -708,18 +773,27 @@ impl DictionaryDatabase {
         let mut all_term_meta_results: Vec<DatabaseTermMeta> = Vec::new();
         let conn = self.conn.lock();
         for chunk in terms_as_strings.chunks(CHUNKS) {
+            let mut chunk_index: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
+            for (idx, item) in chunk.iter().enumerate() {
+                chunk_index.entry(item.as_str()).or_insert(idx);
+            }
+
             let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let query = format!(
                 "SELECT term, mode, data, dictionary FROM term_meta WHERE term IN ({})",
                 placeholders
             );
-            let mut stmt = conn.prepare(&query)?;
+            let mut stmt = conn.prepare_cached(&query)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |row| {
+                let dict_str = row.get_ref(3)?.as_str()?;
+                if !dictionaries.has(dict_str) {
+                    return Ok(None);
+                }
+                let dictionary = dict_str.to_string();
                 let term: String = row.get(0)?;
-                let mode_str: String = row.get(1)?;
+                let mode_str = row.get_ref(1)?.as_str()?;
                 let data_blob: Vec<u8> = row.get(2)?;
-                let dictionary: String = row.get(3)?;
-                let mode = match mode_str.as_str() {
+                let mode = match mode_str {
                     "freq" => TermMetaModeType::Freq,
                     "pitch" => TermMetaModeType::Pitch,
                     "ipa" => TermMetaModeType::Ipa,
@@ -731,7 +805,7 @@ impl DictionaryDatabase {
                             .map(|(t, _)| t)
                             .map_err(|e| {
                                 rusqlite::Error::FromSqlConversionFailure(
-                                    0,
+                                    2,
                                     rusqlite::types::Type::Blob,
                                     Box::new(e),
                                 )
@@ -742,7 +816,7 @@ impl DictionaryDatabase {
                             .map(|(t, _)| t)
                             .map_err(|e| {
                                 rusqlite::Error::FromSqlConversionFailure(
-                                    0,
+                                    2,
                                     rusqlite::types::Type::Blob,
                                     Box::new(e),
                                 )
@@ -753,19 +827,18 @@ impl DictionaryDatabase {
                             .map(|(t, _)| t)
                             .map_err(|e| {
                                 rusqlite::Error::FromSqlConversionFailure(
-                                    0,
+                                    2,
                                     rusqlite::types::Type::Blob,
                                     Box::new(e),
                                 )
                             })?,
                     ),
                 };
-                Ok((term, mode, meta_data, dictionary))
+                Ok(Some((term, mode, meta_data, dictionary)))
             })?;
             for row_result in rows {
-                let (term, mode, data, dictionary) = row_result?;
-                if dictionaries.has(&dictionary) {
-                    let index = chunk.iter().position(|t| *t == term).unwrap_or(0);
+                if let Some((term, mode, data, dictionary)) = row_result? {
+                    let index = chunk_index.get(term.as_str()).copied().unwrap_or(0);
                     all_term_meta_results.push(DatabaseTermMeta {
                         index,
                         term,
@@ -785,8 +858,9 @@ impl DictionaryDatabase {
     ) -> Result<Vec<TermEntry>, Box<DictionaryDatabaseError>> {
         let mut results = Vec::new();
         let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT data FROM terms WHERE sequence = ? AND dictionary = ?")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT data FROM terms WHERE sequence = ? AND dictionary = ?",
+        )?;
         for (idx, req) in items_to_query_vec.iter().enumerate() {
             let seq_val = match req.query_type {
                 QueryType::Sequence(seq) => seq,
@@ -825,7 +899,8 @@ impl DictionaryDatabase {
         }
         let mut results: Vec<Option<DatabaseTag>> = vec![None; queries.len()];
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT data FROM tags WHERE name = ? AND dictionary = ?")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT data FROM tags WHERE name = ? AND dictionary = ?")?;
         for (idx, req) in queries.iter().enumerate() {
             let name = match &req.query_type {
                 QueryType::String(name) => name,
@@ -863,6 +938,16 @@ impl crate::database::DictionaryService for DictionaryDatabase {
         &self,
     ) -> Result<Vec<DictionarySummary>, Box<DictionaryDatabaseError>> {
         self.get_dictionary_summaries()
+    }
+
+    fn remove_dictionary_by_name(&self, name: &str) -> Result<(), Box<DictionaryDatabaseError>> {
+        self.remove_dictionary_by_name(name)
+    }
+
+    fn frequency_dictionary_stats(
+        &self,
+    ) -> Result<IndexMap<String, u32>, Box<DictionaryDatabaseError>> {
+        self.frequency_dictionary_stats()
     }
 
     fn find_tag_meta_bulk(

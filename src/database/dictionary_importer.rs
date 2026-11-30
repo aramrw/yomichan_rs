@@ -34,32 +34,116 @@ use std::sync::Arc;
 
 pub const CHUNKS: usize = 999;
 
+/// Progress snapshot emitted while importing one or more Yomitan dictionary `.zip` files.
+#[derive(Clone, Debug)]
+pub struct ImportProgress {
+    pub file_index: usize,
+    pub total_files: usize,
+    pub dictionary_name: String,
+    pub stage: String,
+    /// Overall completion percentage in `0.0..=100.0`.
+    pub percent: f32,
+}
+
 impl Yomichan {
     /// Imports one or more Yomitan dictionary ZIP files into the database.
-    ///
-    /// This method performs several steps:
-    /// 1. Verifies that all provided paths exist.
-    /// 2. Parses the dictionary data (terms, kanji, tags) from the ZIP files.
-    /// 3. Inserts the data into the library's internal database.
-    /// 4. Automatically updates and persists the engine's configuration to include the new dictionaries.
-    ///
-    /// # Arguments
-    /// * `zip_paths` - A slice of paths to the dictionary `.zip` files.
-    ///
-    /// # Errors
-    /// Returns an [`ImportError`] if any ZIP file is invalid, if a dictionary is already installed,
-    /// or if a database error occurs.
     pub fn import_dictionaries<P: AsRef<Path> + Send + Sync>(
         &self,
         zip_paths: &[P],
     ) -> Result<(), ImportError> {
-        Backend::import_dictionaries_internal(
-            zip_paths,
-            self.options().read().get_current_profile()?,
-            self.db.clone(),
-        )?;
+        self.import_dictionaries_with_progress(zip_paths, |_| {})
+    }
 
-        // Update options in DB
+    /// Imports one or more Yomitan dictionary ZIP files, invoking `on_progress` as each
+    /// archive is parsed, mapped, and written to SQLite.
+    pub fn import_dictionaries_with_progress<P, F>(
+        &self,
+        zip_paths: &[P],
+        on_progress: F,
+    ) -> Result<(), ImportError>
+    where
+        P: AsRef<Path> + Send + Sync,
+        F: Fn(ImportProgress) + Send + Sync,
+    {
+        if zip_paths.is_empty() {
+            return Ok(());
+        }
+        ImportZipError::check_zip_paths(zip_paths)?;
+
+        let current_profile = self.options().read().get_current_profile()?;
+        let total_files = zip_paths.len();
+
+        self.db.begin_import_session()?;
+        let mut imported = Vec::with_capacity(total_files);
+        for (idx, path) in zip_paths.iter().enumerate() {
+            let file_label = path
+                .as_ref()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("dictionary.zip")
+                .to_string();
+            let base = (idx as f32 / total_files as f32) * 100.0;
+            let span = 100.0 / total_files as f32;
+
+            let emit = |sub_frac: f32, dict_name: &str, stage: &str| {
+                on_progress(ImportProgress {
+                    file_index: idx,
+                    total_files,
+                    dictionary_name: dict_name.to_string(),
+                    stage: stage.to_string(),
+                    percent: (base + span * sub_frac.clamp(0.0, 1.0)).clamp(0.0, 99.0),
+                });
+            };
+
+            let res = import_dictionary_with_term_count_progress(
+                path,
+                self.db.clone(),
+                current_profile.clone(),
+                &file_label,
+                &emit,
+            );
+            match res {
+                Ok(pair) => imported.push(pair),
+                Err(err) => {
+                    let _ = self.db.end_import_session();
+                    return Err(err);
+                }
+            }
+        }
+        self.db.end_import_session()?;
+
+        on_progress(ImportProgress {
+            file_index: total_files.saturating_sub(1),
+            total_files,
+            dictionary_name: imported
+                .last()
+                .map(|(o, _)| o.name.clone())
+                .unwrap_or_default(),
+            stage: "Saving settings…".to_string(),
+            percent: 98.0,
+        });
+
+        let first_with_terms = imported
+            .iter()
+            .find(|(_, term_count)| *term_count > 0)
+            .map(|(opt, _)| opt.name.clone());
+
+        let dictionary_opts: IndexMap<String, DictionaryOptions> = imported
+            .into_iter()
+            .map(|(opt, _)| (opt.name.clone(), opt))
+            .collect();
+
+        current_profile.with_ptr_mut(|current_profile| {
+            let main_dictionary = current_profile.get_main_dictionary();
+            if main_dictionary.is_empty() {
+                if let Some(name) = first_with_terms.or_else(|| dictionary_opts.keys().next().cloned())
+                {
+                    current_profile.set_main_dictionary(name);
+                }
+            }
+            current_profile.extend_dictionaries(dictionary_opts);
+        });
+
         let options = self.options().read().clone();
         let data_blob = encode(&options).expect("Failed to encode YomichanOptions");
 
@@ -72,6 +156,14 @@ impl Yomichan {
             )
             .expect("Failed to update options");
 
+        on_progress(ImportProgress {
+            file_index: total_files.saturating_sub(1),
+            total_files,
+            dictionary_name: String::new(),
+            stage: "Import complete".to_string(),
+            percent: 100.0,
+        });
+
         Ok(())
     }
 }
@@ -82,24 +174,37 @@ impl Backend {
         current_profile: Ptr<YomichanProfile>,
         db: Arc<DictionaryDatabase>,
     ) -> Result<(), ImportError> {
+        if zip_paths.is_empty() {
+            return Ok(());
+        }
         ImportZipError::check_zip_paths(zip_paths)?;
-        let options: Vec<DictionaryOptions> = zip_paths
-            .par_iter()
-            .map(|path| import_dictionary(path, db.clone(), current_profile.clone()))
-            .collect::<Result<Vec<DictionaryOptions>, ImportError>>()?;
 
-        let dictionary_opts: IndexMap<String, DictionaryOptions> = options
+        db.begin_import_session()?;
+        let imported_res: Result<Vec<(DictionaryOptions, usize)>, ImportError> = zip_paths
+            .par_iter()
+            .map(|path| import_dictionary_with_term_count(path, db.clone(), current_profile.clone()))
+            .collect();
+        let end_res = db.end_import_session();
+        let imported = imported_res?;
+        end_res?;
+
+        let first_with_terms = imported
+            .iter()
+            .find(|(_, term_count)| *term_count > 0)
+            .map(|(opt, _)| opt.name.clone());
+
+        let dictionary_opts: IndexMap<String, DictionaryOptions> = imported
             .into_iter()
-            .map(|opt| (opt.name.clone(), opt))
+            .map(|(opt, _)| (opt.name.clone(), opt))
             .collect();
 
         current_profile.with_ptr_mut(|current_profile| {
             let main_dictionary = current_profile.get_main_dictionary();
             if main_dictionary.is_empty() {
-                let name = dictionary_opts
-                    .get_index(0)
-                    .expect("[unexpected] dictionary options created but len is 0");
-                current_profile.set_main_dictionary(name.0.to_string());
+                if let Some(name) = first_with_terms.or_else(|| dictionary_opts.keys().next().cloned())
+                {
+                    current_profile.set_main_dictionary(name);
+                }
             }
             current_profile.extend_dictionaries(dictionary_opts);
         });
@@ -164,14 +269,39 @@ pub struct MetaCounts {
 pub fn import_dictionary<P: AsRef<Path>>(
     zip_path: P,
     db: Arc<DictionaryDatabase>,
-    _current_profile: Ptr<YomichanProfile>,
+    current_profile: Ptr<YomichanProfile>,
 ) -> Result<DictionaryOptions, ImportError> {
+    db.begin_import_session()?;
+    let res = import_dictionary_with_term_count(zip_path, db.clone(), current_profile);
+    let end_res = db.end_import_session();
+    let (opts, _) = res?;
+    end_res?;
+    Ok(opts)
+}
+
+fn import_dictionary_with_term_count<P: AsRef<Path>>(
+    zip_path: P,
+    db: Arc<DictionaryDatabase>,
+    current_profile: Ptr<YomichanProfile>,
+) -> Result<(DictionaryOptions, usize), ImportError> {
+    import_dictionary_with_term_count_progress(zip_path, db, current_profile, "", &|_, _, _| {})
+}
+
+fn import_dictionary_with_term_count_progress<P: AsRef<Path>>(
+    zip_path: P,
+    db: Arc<DictionaryDatabase>,
+    _current_profile: Ptr<YomichanProfile>,
+    file_label: &str,
+    on_step: &dyn Fn(f32, &str, &str),
+) -> Result<(DictionaryOptions, usize), ImportError> {
+    on_step(0.05, file_label, "Parsing ZIP archive…");
     let external_data = yomichan_importer::import_dictionary(&zip_path)?;
     tracing::info!(
         "Mapping dictionary data for: {}",
         external_data.summary.title
     );
     let dict_name = external_data.summary.title.clone();
+    on_step(0.25, &dict_name, "Mapping entries…");
 
     let tag_list: Vec<DatabaseTag> = external_data
         .tag_list
@@ -312,18 +442,17 @@ pub fn import_dictionary<P: AsRef<Path>>(
         }),
     }).collect();
 
+    let dict_title_for_progress = dict_name.clone();
+
     let total_terms = external_data.term_list.len();
     tracing::info!("Inserting {} terms...", total_terms);
 
     {
-        db.begin_import_session()
-            .expect("Failed to start import session");
         let conn_lock = db.conn.lock();
-        let conn = conn_lock
-            .unchecked_transaction()
-            .expect("Failed to start transaction");
+        let conn = conn_lock.unchecked_transaction()?;
 
         let mut inserted_count = 0;
+        let mut last_pct_bucket = 0usize;
         for chunk in external_data.term_list.chunks(CHUNKS) {
             let serialized_chunk: Vec<SerializedTerm> = chunk
                 .into_par_iter()
@@ -396,6 +525,18 @@ pub fn import_dictionary<P: AsRef<Path>>(
             conn.execute(&sql, rusqlite::params_from_iter(params))
                 .expect("Batch insert failed");
             inserted_count += chunk.len();
+            if total_terms > 0 {
+                let bucket = (inserted_count * 25) / total_terms;
+                if bucket > last_pct_bucket || inserted_count == total_terms {
+                    last_pct_bucket = bucket;
+                    let frac = 0.40 + 0.45 * (inserted_count as f32 / total_terms as f32);
+                    on_step(
+                        frac,
+                        &dict_title_for_progress,
+                        &format!("Writing terms ({inserted_count}/{total_terms})…"),
+                    );
+                }
+            }
             if inserted_count % 100000 == 0 || inserted_count == total_terms {
                 tracing::info!("Inserted {}/{} terms", inserted_count, total_terms);
             }
@@ -452,7 +593,7 @@ pub fn import_dictionary<P: AsRef<Path>>(
         enabled: true,
         allow_secondary_searches: true,
         definitions_collapsible: DictionaryDefinitionsCollapsible::default(),
-        parts_of_speech_filter: false,
+        parts_of_speech_filter: true,
         use_deinflections: true,
         styles: None,
     };
@@ -545,8 +686,7 @@ pub fn import_dictionary<P: AsRef<Path>>(
         "Import finished for dictionary: {}",
         dictionary_options.name
     );
-    db.end_import_session().expect("Failed to end import session");
-    Ok(dictionary_options)
+    Ok((dictionary_options, total_terms))
 }
 
 fn insert_kanji_batched(

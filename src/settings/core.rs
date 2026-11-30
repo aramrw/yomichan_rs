@@ -293,6 +293,10 @@ impl YomichanProfile {
     /// * `iso` - The ISO 639-1 code for the language (e.g., "ja" for Japanese, "en" for English).
     pub fn set_language(&mut self, iso: &str) {
         self.options.general.language = iso.to_string();
+        self.options.translation.search_resolution = match iso {
+            "ja" | "zh" | "yue" | "ko" => SearchResolution::Letter,
+            _ => SearchResolution::Word,
+        };
     }
 
     /// Extends the profile's dictionary options with new entries.
@@ -808,7 +812,7 @@ impl DictionaryOptions {
             enabled: true,
             allow_secondary_searches: false,
             definitions_collapsible: DictionaryDefinitionsCollapsible::Expanded,
-            parts_of_speech_filter: false,
+            parts_of_speech_filter: true,
             use_deinflections: true,
             styles: None,
         }
@@ -917,6 +921,37 @@ pub enum AnkiTermFieldType {
 }
 
 impl AnkiTermFieldType {
+    /// Returns the target Anki field name for this mapping.
+    pub fn field_name(&self) -> &str {
+        match self {
+            AnkiTermFieldType::Term(name)
+            | AnkiTermFieldType::Reading(name)
+            | AnkiTermFieldType::Sentence(name)
+            | AnkiTermFieldType::Definition(name)
+            | AnkiTermFieldType::TermAudio(name)
+            | AnkiTermFieldType::SentenceAudio(name)
+            | AnkiTermFieldType::Image(name)
+            | AnkiTermFieldType::Frequency(name) => name.as_str(),
+        }
+    }
+
+    /// Validates that every mapped field name exists in `model.fields`.
+    pub fn validate_for_model(
+        mappings: &[AnkiTermFieldType],
+        model: &FullModelDetails,
+    ) -> Result<(), AnkiFieldsError> {
+        for mapping in mappings {
+            let field = mapping.field_name();
+            if !model.fields.iter().any(|f| f == field) {
+                return Err(AnkiFieldsError::FieldNotFound {
+                    model: model.name.clone(),
+                    field: field.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Converts a slice of user-provided `FieldIndex` mappings into a persistent,
     /// name-based `Vec<AnkiTermFieldType>`.
     ///
@@ -1104,7 +1139,7 @@ impl GlobalAnkiOptions {
         let map = self.decks_map();
         map.get_index(i)
             .map(|(k, v)| (k.as_str(), v))
-            .ok_or(AnkiFieldsError::ModelOutOfBounds(i))
+            .ok_or(AnkiFieldsError::DeckOutOfBounds(i))
     }
 
     /// Finds a note model by its name.
@@ -1169,6 +1204,9 @@ pub enum AnkiFieldsError {
         index: usize,
         fields_len: usize,
     },
+    /// Indicates that a named field does not exist on the selected Anki model.
+    #[error("[ankimodel::{model}] field '{field}' does not exist")]
+    FieldNotFound { model: String, field: String },
 }
 
 /// Type to cache Anki note creation options.

@@ -145,4 +145,8 @@
 
 pub mod core;
 
-pub use core::{DisplayAnki, DisplayAnkiError};
+pub use anki_direct::notes::Note;
+pub use core::{
+    format_definitions, format_frequencies, DefinitionFormat, DisplayAnki, DisplayAnkiError,
+    KnowledgeState, LemmaKnowledge, NoteBuildOptions,
+};

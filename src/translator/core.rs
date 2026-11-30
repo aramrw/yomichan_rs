@@ -652,26 +652,28 @@ impl Translator {
                 return cmp;
             }
 
-            // 3. Sort by length of the shortest text processing chain (ascending)
-            // i = self._get_shortest_text_processing_chain_length(v1.text_processor_rule_chain_candidates) - self._get_shortest_text_processing_chain_length(v2.text_processor_rule_chain_candidates);
-            let len1 = self._get_shortest_text_processing_chain_length(
-                &v1.text_processor_rule_chain_candidates,
-            );
-            let len2 = self._get_shortest_text_processing_chain_length(
-                &v2.text_processor_rule_chain_candidates,
-            );
-            let cmp = len1.cmp(&len2);
-            if cmp != Ordering::Equal {
-                return cmp;
-            }
-
-            // 4. Sort by length of the shortest inflection chain (ascending)
-            // i = self._get_shortest_inflection_chain_length(v1.inflection_rule_chain_candidates) - self._get_shortest_inflection_chain_length(v2.inflection_rule_chain_candidates);
+            // 3. Sort by length of the shortest inflection chain (ascending)
+            // Checking inflection length before text processing (e.g. decapitalization) ensures
+            // sentence-initial verbs/adjectives ("Machen" -> "machen", 0 inflections) beat rare
+            // inflected noun plurals ("Machen" -> "Mache", 1 inflection) while preserving exact
+            // capitalized nouns ("Haus" -> "Haus", 0 inflections, 0 text processing).
             let len1 =
                 self._get_shortest_inflection_chain_length(&v1.inflection_rule_chain_candidates);
             let len2 =
                 self._get_shortest_inflection_chain_length(&v2.inflection_rule_chain_candidates);
             let cmp = len1.cmp(&len2);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+
+            // 4. Sort by length of the shortest text processing chain (ascending)
+            let tp_len1 = self._get_shortest_text_processing_chain_length(
+                &v1.text_processor_rule_chain_candidates,
+            );
+            let tp_len2 = self._get_shortest_text_processing_chain_length(
+                &v2.text_processor_rule_chain_candidates,
+            );
+            let cmp = tp_len1.cmp(&tp_len2);
             if cmp != Ordering::Equal {
                 return cmp;
             }
@@ -685,9 +687,27 @@ impl Translator {
                 return cmp;
             }
 
+            // 5b. When both entries relied on deinflection, prefer explicit dictionary deinflections
+            // (e.g. Wiktionary `form_of`: "weißt" -> "wissen") over algorithmic suffix guesses.
+            let dict_deinflect1 = len1 > 0 && Self::_has_dictionary_deinflection(&v1.inflection_rule_chain_candidates, len1);
+            let dict_deinflect2 = len2 > 0 && Self::_has_dictionary_deinflection(&v2.inflection_rule_chain_candidates, len2);
+            let cmp = dict_deinflect2.cmp(&dict_deinflect1);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+
             // 6. Sort by frequency order (ascending)
             // i = v1.frequency_order - v2.frequency_order;
             let cmp = v1.frequency_order.cmp(&v2.frequency_order);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+
+            // 6b. If frequency_order is tied (e.g. no single sort_frequency_dictionary set),
+            // prefer the more common entry using its best (minimum positive) frequency rank.
+            let min_freq1 = Self::_min_positive_frequency(&v1.frequencies);
+            let min_freq2 = Self::_min_positive_frequency(&v2.frequencies);
+            let cmp = min_freq1.cmp(&min_freq2);
             if cmp != Ordering::Equal {
                 return cmp;
             }
@@ -751,6 +771,29 @@ impl Translator {
             .map(|candidate| candidate.inflection_rules.len())
             .min()
             .unwrap_or(0)
+    }
+
+    fn _has_dictionary_deinflection(
+        candidates: &[InternalInflectionRuleChainCandidate],
+        target_len: usize,
+    ) -> bool {
+        candidates.iter().any(|c| {
+            c.inflection_rules.len() == target_len
+                && matches!(
+                    c.source,
+                    deinflector::transformer::InflectionSource::Dictionary
+                        | deinflector::transformer::InflectionSource::Both
+                )
+        })
+    }
+
+    fn _min_positive_frequency(frequencies: &[TermFrequency]) -> i128 {
+        frequencies
+            .iter()
+            .map(|f| f.frequency)
+            .filter(|&r| r > 0)
+            .min()
+            .unwrap_or(i128::MAX)
     }
 
     // Corrected _update_sort_frequencies
@@ -2792,7 +2835,20 @@ impl Translator {
 
     fn _get_deinflections(&self, text: &str, opts: &FindTermsOptions) -> Vec<DatabaseDeinflection> {
         let mut deinflections = if opts.deinflect {
-            self._get_algorithm_deinflections(text, opts).unwrap()
+            match self._get_algorithm_deinflections(text, opts) {
+                Ok(d) => d,
+                Err(err) => {
+                    tracing::warn!("Deinflection unavailable for '{}': {err:?}", opts.language);
+                    vec![Translator::_create_deinflection(
+                        text,
+                        text,
+                        text,
+                        0,
+                        vec![],
+                        vec![],
+                    )]
+                }
+            }
         } else {
             vec![Translator::_create_deinflection(
                 text,

@@ -39,7 +39,15 @@ impl Backend {
         let options = match opts_blob {
             Some(blob) => native_model::decode::<YomichanOptions>(blob)
                 .map(|(t, _)| t)
-                .expect("Failed to decode options"),
+                .map_err(|e| {
+                    Box::new(DictionaryDatabaseError::Database(Box::new(
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            Box::new(e),
+                        ),
+                    )))
+                })?,
             None => YomichanOptions::new(),
         };
         let backend = Self {
@@ -53,15 +61,13 @@ impl Backend {
 
     #[cfg(feature = "anki")]
     pub fn default_sync(db: Arc<dyn DictionaryService>) -> Result<Self, DisplayAnkiError> {
-        // TODO: r_transaction was part of native_db.
-        // Need to implement settings retrieval via DictionaryService (sqlite).
         let opts_blob = db
             .get_settings()
             .map_err(|e| DisplayAnkiError::Custom(e.to_string()))?;
         let options: YomichanOptions = match opts_blob {
             Some(blob) => native_model::decode::<YomichanOptions>(blob)
                 .map(|(t, _)| t)
-                .expect("Failed to decode options"),
+                .map_err(|e| DisplayAnkiError::Database(format!("Failed to decode options: {e}")))?,
             None => YomichanOptions::new(),
         };
         let options: Ptr<YomichanOptions> = options.into();
@@ -136,6 +142,32 @@ impl Yomichan {
         })
     }
 
+    /// Enables or disables part-of-speech filtering across all dictionaries in the active profile.
+    pub fn set_parts_of_speech_filter(&self, enabled: bool) -> ProfileResult<()> {
+        self.with_profile_mut(|profile| {
+            for dict in profile.dictionaries_mut().values_mut() {
+                dict.parts_of_speech_filter = enabled;
+            }
+        })
+    }
+
+    /// Sets the text scanning search resolution (`Word` for spaced languages, `Letter` for CJK).
+    pub fn set_search_resolution(
+        &self,
+        resolution: crate::settings::core::SearchResolution,
+    ) -> ProfileResult<()> {
+        self.with_profile_mut(|profile| {
+            profile.options_mut().translation.search_resolution = resolution;
+        })
+    }
+
+    /// Sets the preferred frequency dictionary used to sort term search results.
+    pub fn set_sort_frequency_dictionary(&self, dict: Option<String>) -> ProfileResult<()> {
+        self.with_profile_mut(|profile| {
+            profile.options_mut().general.sort_frequency_dictionary = dict;
+        })
+    }
+
     /// Deletes dictionaries from the database and options by name, in memory only.
     pub fn delete_dictionaries_by_names_in_memory(
         &self,
@@ -183,21 +215,43 @@ impl Yomichan {
         self.db.get_dictionary_summaries()
     }
 
-    // 1. Remove from databasel + all profiles in memory
-    // 2. Persist updated options to database via
+    pub fn dictionary_count(&self) -> Result<usize, Box<DictionaryDatabaseError>> {
+        self.db.get_dictionary_count()
+    }
+
+    // 1. Remove from database + all profiles in memory
+    // 2. Persist updated options to database
     pub fn remove_dictionary(&self, name: &str) -> Result<(), DBError> {
-        self.db.get_dictionary_summaries().map_err(|e| {
+        self.db.remove_dictionary_by_name(name).map_err(|e| {
             DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
                 e.to_string(),
             ))
         })?;
 
+        let remaining_with_terms: Vec<String> = self
+            .db
+            .get_dictionary_summaries()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.counts.terms.total > 0)
+            .map(|s| s.title)
+            .collect();
+
         {
             let opts_ptr = self.options();
-            let mut opts = opts_ptr.write();
-            for profile in opts.profiles.values_mut() {
+            let opts = opts_ptr.write();
+            for profile in opts.profiles.values() {
                 profile.with_ptr_mut(|p| {
                     p.dictionaries_mut().swap_remove(name);
+                    if p.get_main_dictionary() == name {
+                        let fallback = remaining_with_terms
+                            .iter()
+                            .find(|title| p.dictionaries().contains_key(title.as_str()))
+                            .cloned()
+                            .or_else(|| p.dictionaries().keys().next().cloned())
+                            .unwrap_or_default();
+                        p.set_main_dictionary(fallback);
+                    }
                 });
             }
         }

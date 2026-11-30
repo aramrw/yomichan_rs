@@ -120,6 +120,7 @@ pub use crate::database::DictionaryService;
 pub use crate::models::dictionary::{
     TermDefinition, TermDictionaryEntry, TermFrequency, TermHeadword, TermPronunciation,
 };
+pub use crate::models::freq::{normalize_frequency_rank, FrequencyInfo};
 pub use crate::scanner::core::{
     SearchResult, SearchSegment, TermSearchResults, TermSearchResultsSegment, TextScanner,
 };
@@ -138,6 +139,7 @@ pub use parking_lot;
 /// A Yomichan Dictionary instance, providing a comprehensive interface for dictionary lookups,
 /// text processing, and anki integration.
 pub struct Yomichan {
+    db_path: PathBuf,
     db: Arc<DictionaryDatabase>,
     backend: Backend,
 }
@@ -153,7 +155,10 @@ impl Yomichan {
     pub fn new(path: impl AsRef<Path>) -> Result<Self, YomichanError> {
         let path = path.as_ref().to_path_buf();
         let db_path = resolve_db_path(path)?;
-        let db = Arc::new(DictionaryDatabase::new(db_path));
+        let db = Arc::new(
+            DictionaryDatabase::try_new(&db_path)
+                .map_err(|err| InitError::DatabaseConnectionFailed(err.to_string()))?,
+        );
         #[cfg(not(feature = "anki"))]
         let backend = Backend::new(db.clone()).map_err(|err| {
             DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
@@ -162,7 +167,109 @@ impl Yomichan {
         })?;
         #[cfg(feature = "anki")]
         let backend = Backend::default_sync(db.clone())?;
-        Ok(Self { db, backend })
+        Ok(Self {
+            db_path,
+            db,
+            backend,
+        })
+    }
+
+    /// Returns the resolved path to the underlying `.ycd` database file.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Returns the currently selected profile's ISO language code.
+    pub fn language(&self) -> ProfileResult<String> {
+        self.with_profile(|profile| profile.options().general.language.clone())
+    }
+
+    /// Returns normalized and raw frequency metadata for a single `lemma` across all enabled
+    /// frequency dictionaries in the current profile.
+    pub fn get_frequencies(&self, lemma: &str) -> Result<Vec<FrequencyInfo>, YomichanError> {
+        let mut map = self.get_frequencies_bulk(&[lemma.to_string()])?;
+        Ok(map.remove(lemma).unwrap_or_default())
+    }
+
+    /// Batch-fetches normalized and raw frequency metadata for multiple `lemmas` in one SQLite pass.
+    pub fn get_frequencies_bulk(
+        &self,
+        lemmas: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<FrequencyInfo>>, YomichanError> {
+        use crate::database::dictionary_database::DatabaseMetaMatchType;
+        use indexmap::IndexSet;
+        use yomichan_importer::dictionary_data::TermMetaFreqDataMatchType;
+
+        if lemmas.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+
+        let enabled_dicts: IndexSet<String> = self.with_profile(|p| {
+            p.dictionaries()
+                .iter()
+                .filter(|(_, d)| d.enabled)
+                .map(|(k, _)| k.clone())
+                .collect()
+        })?;
+
+        let stats = self.db.frequency_dictionary_stats().map_err(|e| {
+            DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
+                e.to_string(),
+            ))
+        })?;
+
+        let keys: IndexSet<String> = lemmas.iter().cloned().collect();
+        let metas = self
+            .db
+            .find_term_meta_bulk(&keys, &enabled_dicts)
+            .map_err(|e| {
+                DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
+                    e.to_string(),
+                ))
+            })?;
+
+        let mut best_by_term_dict: std::collections::HashMap<(String, String), (u32, Option<String>)> =
+            std::collections::HashMap::new();
+
+        for meta in metas {
+            if let DatabaseMetaMatchType::Frequency(freq) = meta.data {
+                let info = match &freq.data {
+                    TermMetaFreqDataMatchType::WithReading(wr) => wr.frequency.get_frequency_info(),
+                    TermMetaFreqDataMatchType::Generic(g) => g.get_frequency_info(),
+                };
+                if info.frequency <= 0 {
+                    continue;
+                }
+                let rank = info.frequency.min(u32::MAX as i128) as u32;
+                let key = (meta.term.clone(), meta.dictionary.clone());
+                best_by_term_dict
+                    .entry(key)
+                    .and_modify(|existing| {
+                        if rank < existing.0 {
+                            *existing = (rank, info.display_value.clone());
+                        }
+                    })
+                    .or_insert((rank, info.display_value));
+            }
+        }
+
+        let mut result: std::collections::HashMap<String, Vec<FrequencyInfo>> =
+            std::collections::HashMap::new();
+        for ((term, dictionary), (rank, display_value)) in best_by_term_dict {
+            let max_rank = stats.get(&dictionary).copied().unwrap_or(rank.max(2));
+            let normalized = normalize_frequency_rank(rank, max_rank);
+            result.entry(term).or_default().push(FrequencyInfo {
+                dictionary,
+                rank,
+                display_value,
+                normalized,
+            });
+        }
+
+        for list in result.values_mut() {
+            list.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.dictionary.cmp(&b.dictionary)));
+        }
+        Ok(result)
     }
 
     /// Returns a reference to the underlying dictionary database.
@@ -186,6 +293,17 @@ impl Yomichan {
     /// A [`SearchResult`] containing parsed segments and matched dictionary entries.
     pub fn search(&self, text: &str) -> Result<SearchResult, YomichanError> {
         self.search_structured(text)
+    }
+
+    /// Searches only at offset 0 of `text`, returning the longest matching segment.
+    ///
+    /// Ideal for low-latency hover lookups where full-sentence segmentation is unnecessary.
+    pub fn search_first(&self, text: &str) -> Result<Option<SearchSegment>, YomichanError> {
+        let profile = self.backend.get_current_profile()?;
+        let profile = profile.read();
+        let opts = profile.options();
+        let res = self.backend.scanner.search_at_start(text, opts);
+        Ok(res.and_then(crate::scanner::core::SentenceParser::parse_first_segment))
     }
 
     /// Performs a structured search on the given text using the current profile.
@@ -261,14 +379,18 @@ fn resolve_db_path(p: PathBuf) -> Result<PathBuf, Box<InitError>> {
     const DB_SUBDIR: &str = "yomichan_rs";
     if p.extension() == Some(std::ffi::OsStr::new("ycd")) {
         if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                return Err(InitError::MissingParent { p }.into());
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| Box::new(InitError::Io(e)))?;
             }
         }
         return Ok(p);
     }
     if p.is_file() {
         return Err(InitError::InvalidPath { p }.into());
+    }
+    if !p.exists() {
+        std::fs::create_dir_all(&p).map_err(|e| Box::new(InitError::Io(e)))?;
+        return Ok(p.join(DB_FILENAME));
     }
     if p.is_dir() {
         let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&p)
@@ -314,5 +436,87 @@ mod yomichan_ergonomics_tests {
             .with_profile(|profile| profile.options().general.language.clone())
             .expect("Should access profile");
         assert_eq!(read_lang, "es");
+    }
+
+    #[test]
+    fn test_resolve_db_path_variants() {
+        let rel = resolve_db_path(PathBuf::from("relative_test.ycd")).unwrap();
+        assert_eq!(rel, PathBuf::from("relative_test.ycd"));
+
+        let base = std::env::temp_dir().join(format!("yomichan_resolve_{}", uuid::Uuid::new_v4()));
+        let nested_ycd = base.join("nested").join("custom.ycd");
+        let resolved_nested = resolve_db_path(nested_ycd.clone()).unwrap();
+        assert_eq!(resolved_nested, nested_ycd);
+        assert!(base.join("nested").is_dir());
+
+        let new_dir = base.join("fresh_dir");
+        let resolved_dir = resolve_db_path(new_dir.clone()).unwrap();
+        assert_eq!(resolved_dir, new_dir.join("db.ycd"));
+        assert!(new_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_remove_dictionary_clears_sqlite_and_profile() {
+        let base = std::env::temp_dir().join(format!("yomichan_rm_{}", uuid::Uuid::new_v4()));
+        let db_path = base.join("test.ycd");
+
+        {
+            let ycd = Yomichan::new(&db_path).unwrap();
+            let conn = ycd.db().conn.lock();
+            conn.execute(
+                "INSERT INTO summaries (title, data) VALUES (?, ?)",
+                rusqlite::params!["TestDict", vec![1u8, 2, 3]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO terms (id, expression, reading, expression_reverse, reading_reverse, sequence, dictionary, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params!["t1", "Haus", "", "suaH", "", 1i64, "TestDict", vec![1u8]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO term_meta (id, term, mode, dictionary, data) VALUES (?, ?, ?, ?, ?)",
+                rusqlite::params!["m1", "Haus", "freq", "TestDict", vec![1u8]],
+            )
+            .unwrap();
+            drop(conn);
+
+            ycd.with_profile_mut(|p| {
+                p.set_main_dictionary("TestDict".to_string());
+                p.dictionaries_mut().insert(
+                    "TestDict".to_string(),
+                    crate::settings::core::DictionaryOptions::new("TestDict".to_string()),
+                );
+            })
+            .unwrap();
+            ycd.save_settings().unwrap();
+
+            ycd.remove_dictionary("TestDict").unwrap();
+
+            let conn = ycd.db().conn.lock();
+            let summary_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM summaries WHERE title = 'TestDict'", [], |r| r.get(0))
+                .unwrap();
+            let term_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM terms WHERE dictionary = 'TestDict'", [], |r| r.get(0))
+                .unwrap();
+            let meta_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM term_meta WHERE dictionary = 'TestDict'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(summary_count, 0);
+            assert_eq!(term_count, 0);
+            assert_eq!(meta_count, 0);
+        }
+
+        let reopened = Yomichan::new(&db_path).unwrap();
+        reopened
+            .with_profile(|p| {
+                assert!(p.get_main_dictionary().is_empty());
+                assert!(!p.dictionaries().contains_key("TestDict"));
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
