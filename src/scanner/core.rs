@@ -1,6 +1,6 @@
-use std::{cmp, collections::HashSet, sync::Arc};
+use std::{cmp, sync::Arc};
 
-use indexmap::IndexMap;
+use crate::{FastHashSet, FastIndexMap};
 
 use serde::{Deserialize, Serialize};
 use yomichan_importer::dictionary_database::TermSourceMatchType;
@@ -62,7 +62,7 @@ impl SentenceParser {
             }];
         }
 
-        let mut grouped_by_source = IndexMap::<String, Vec<TermDictionaryEntry>>::new();
+        let mut grouped_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
         for entry in results.dictionary_entries {
             if let Some(source) = Self::find_primary_source(&entry) {
                 grouped_by_source
@@ -91,7 +91,7 @@ impl SentenceParser {
             if let Some(found_key) = best_match {
                 let entries_for_key = grouped_by_source.get(found_key).unwrap();
 
-                let mut seen_entries = HashSet::new();
+                let mut seen_entries = FastHashSet::default();
                 let unique_entries: Vec<TermDictionaryEntry> = entries_for_key
                     .iter()
                     .filter(|entry| {
@@ -133,7 +133,7 @@ impl SentenceParser {
             return None;
         }
 
-        let mut grouped_by_source = IndexMap::<String, Vec<TermDictionaryEntry>>::new();
+        let mut grouped_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
         for entry in results.dictionary_entries {
             if let Some(source) = Self::find_primary_source(&entry) {
                 grouped_by_source
@@ -151,7 +151,7 @@ impl SentenceParser {
             .clone();
 
         let entries_for_key = grouped_by_source.swap_remove(&best_key)?;
-        let mut seen_entries = HashSet::new();
+        let mut seen_entries = FastHashSet::default();
         let mut unique_entries = Vec::with_capacity(entries_for_key.len());
         for entry in entries_for_key {
             if let (Some(headword), Some(definition)) =
@@ -264,6 +264,11 @@ impl TextScanner {
             // Default to exact matching
             match_type: TermSourceMatchType::Exact,
         }
+    }
+
+    /// Clears cached database tag lookups inside the translator.
+    pub(crate) fn clear_caches(&self) {
+        self.translator.clear_dbtag_caches();
     }
 
     #[inline]

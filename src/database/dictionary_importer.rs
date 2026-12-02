@@ -155,6 +155,7 @@ impl Yomichan {
                 params!["options", data_blob],
             )
             .expect("Failed to update options");
+        self.backend.scanner.clear_caches();
 
         on_progress(ImportProgress {
             file_index: total_files.saturating_sub(1),

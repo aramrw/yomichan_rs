@@ -208,6 +208,7 @@ impl Yomichan {
                 e.to_string(),
             ))
         })?;
+        self.backend.scanner.clear_caches();
 
         Ok(())
     }
@@ -276,6 +277,7 @@ impl Yomichan {
                 e.to_string(),
             ))
         })?;
+        self.backend.scanner.clear_caches();
 
         Ok(())
     }

@@ -16,29 +16,32 @@ use std::sync::Arc;
 use log;
 use serde::{Deserialize, Serialize};
 
-use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::path::Path;
+
+use crate::{FastHashMap, FastHashSet};
+use rapidhash::HashMapExt;
 
 pub trait DictionarySet: Sync + Send {
     fn has(&self, value: &str) -> bool;
 }
 
-impl DictionarySet for IndexSet<String> {
+impl<S: BuildHasher + Send + Sync> DictionarySet for IndexSet<String, S> {
     fn has(&self, value: &str) -> bool {
         self.contains(value)
     }
 }
-impl DictionarySet for &IndexSet<String> {
+impl<S: BuildHasher + Send + Sync> DictionarySet for &IndexSet<String, S> {
     fn has(&self, value: &str) -> bool {
         self.contains(value)
     }
 }
-impl<V: Send + Sync> DictionarySet for IndexMap<String, V> {
+impl<V: Send + Sync, S: BuildHasher + Send + Sync> DictionarySet for IndexMap<String, V, S> {
     fn has(&self, value: &str) -> bool {
         self.contains_key(value)
     }
 }
-impl<V: Send + Sync> DictionarySet for &IndexMap<String, V> {
+impl<V: Send + Sync, S: BuildHasher + Send + Sync> DictionarySet for &IndexMap<String, V, S> {
     fn has(&self, value: &str) -> bool {
         self.contains_key(value)
     }
@@ -597,13 +600,13 @@ impl DictionaryDatabase {
             "reading"
         };
         let mut all_final_results: Vec<TermEntry> = Vec::new();
-        let mut visited_ids: IndexSet<String> = IndexSet::new();
+        let mut visited_ids: FastHashSet<String> = FastHashSet::default();
         if processed_term_list.is_empty() {
             return Ok(all_final_results);
         }
         let conn = self.conn.lock();
         for chunk in processed_term_list.chunks(CHUNKS) {
-            let mut chunk_index: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
+            let mut chunk_index: FastHashMap<&str, usize> = FastHashMap::with_capacity(chunk.len());
             for (idx, item) in chunk.iter().enumerate() {
                 chunk_index.entry(item.as_str()).or_insert(idx);
             }
@@ -773,7 +776,7 @@ impl DictionaryDatabase {
         let mut all_term_meta_results: Vec<DatabaseTermMeta> = Vec::new();
         let conn = self.conn.lock();
         for chunk in terms_as_strings.chunks(CHUNKS) {
-            let mut chunk_index: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
+            let mut chunk_index: FastHashMap<&str, usize> = FastHashMap::with_capacity(chunk.len());
             for (idx, item) in chunk.iter().enumerate() {
                 chunk_index.entry(item.as_str()).or_insert(idx);
             }

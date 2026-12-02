@@ -1,9 +1,7 @@
+use crate::{settings::core::SearchResolution, FastIndexMap, FastIndexSet};
 use deinflector::language_d::FindTermsTextReplacements;
-use yomichan_importer::dictionary_database::TermSourceMatchType;
-use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
-
-use crate::settings::core::SearchResolution;
+use yomichan_importer::dictionary_database::TermSourceMatchType;
 
 // Kanji
 
@@ -51,7 +49,7 @@ pub struct FindTermsOptions {
     /// The key is the dictionary name.
     pub enabled_dictionary_map: TermEnabledDictionaryMap,
     /// A set of dictionary names which should have definitions removed.
-    pub exclude_dictionary_definitions: Option<IndexSet<String>>,
+    pub exclude_dictionary_definitions: Option<FastIndexSet<String>>,
     /// Whether every substring should be searched for, or only whole words.
     pub search_resolution: SearchResolution,
     /// ISO-639 code of the language.
@@ -68,7 +66,7 @@ impl FindTermsOptions {
             sort_frequency_dictionary_order: FindTermsSortOrder::Ascending,
             remove_non_japanese_characters: false,
             text_replacements: vec![],
-            enabled_dictionary_map: IndexMap::default(),
+            enabled_dictionary_map: FastIndexMap::default(),
             exclude_dictionary_definitions: None,
             search_resolution: SearchResolution::Word,
             language: language.to_string(),
@@ -100,7 +98,7 @@ impl FindTermsSortOrder {
     }
 }
 
-pub type FindTermDictionaryMap = IndexMap<String, FindTermDictionary>;
+pub type FindTermDictionaryMap = FastIndexMap<String, FindTermDictionary>;
 
 /// Details about a dictionary.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,5 +121,5 @@ pub struct FindTermDictionary {
 //     }
 // }
 
-pub type TermEnabledDictionaryMap = IndexMap<String, FindTermDictionary>;
-pub type KanjiEnabledDictionaryMap = IndexMap<String, FindKanjiDictionary>;
+pub type TermEnabledDictionaryMap = FastIndexMap<String, FindTermDictionary>;
+pub type KanjiEnabledDictionaryMap = FastIndexMap<String, FindKanjiDictionary>;

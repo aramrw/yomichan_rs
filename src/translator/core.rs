@@ -75,8 +75,11 @@ use yomichan_importer::{
         TermGlossaryContentGroup, TermGlossaryDeinflection, TermGlossaryGroupType,
     },
 };
-use indexmap::{IndexMap, IndexSet};
+use crate::{FastHashMap, FastHashSet, FastIndexMap, FastIndexSet};
+use compact_str::CompactString;
+use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
     collections::VecDeque,
@@ -91,7 +94,7 @@ use parking_lot::RwLock;
 pub struct Translator {
     pub db: Arc<dyn DictionaryService>,
     pub mlt: MultiLanguageTransformer,
-    pub tag_cache: RwLock<IndexMap<String, TagCache>>,
+    pub tag_cache: RwLock<FastIndexMap<String, TagCache>>,
     pub number_regex: &'static Regex,
     pub text_processors: TextProcessorMap,
     pub reading_normalizers: ReadingNormalizerMap,
@@ -110,10 +113,10 @@ impl Translator {
         Self {
             db,
             mlt: MultiLanguageTransformer::default(),
-            tag_cache: RwLock::new(IndexMap::new()),
+            tag_cache: RwLock::new(FastIndexMap::default()),
             number_regex: &*TRANSLATOR_NUMBER_REGEX,
-            text_processors: IndexMap::new(),
-            reading_normalizers: IndexMap::new(),
+            text_processors: FastIndexMap::default(),
+            reading_normalizers: FastIndexMap::default(),
         }
     }
     /// Initializes the instance for use.
@@ -138,9 +141,7 @@ impl Translator {
     }
     /// Clears the database tag cache.
     /// This should be called if the database is changed.
-    ///
-    /// Why is this not used?!
-    fn clear_dbtag_caches(&self) {
+    pub(crate) fn clear_dbtag_caches(&self) {
         self.tag_cache.write().clear();
     }
     /// Finds term definitions for the given text.
@@ -226,7 +227,8 @@ impl Translator {
             // this is most likely incorrect because of references
             false => {
                 if let Some(sort_frequency_dictionary) = sort_frequency_dictionary {
-                    let mut sort_dictionary_map: TermEnabledDictionaryMap = IndexMap::new();
+                    let mut sort_dictionary_map: TermEnabledDictionaryMap =
+                        FastIndexMap::default();
                     let value = enabled_dictionary_map.get(sort_frequency_dictionary);
                     // in js the values inside the map (sort_frequency_dictionary & value)
                     // return mutable references with .get(),
@@ -269,33 +271,11 @@ impl Translator {
 
             // Frequencies part
             if entry.frequencies.len() > 1 {
-                let mut sorted_frequencies_as_term_type: Vec<TermType> =
-                    entry.frequencies.iter().map(|f| f.clone().into()).collect();
-
-                Translator::_sort_term_dictionary_entry_simple_data_mut(
-                    &mut sorted_frequencies_as_term_type,
-                );
-
-                entry.frequencies = sorted_frequencies_as_term_type
-                    .into_iter()
-                    .map(|tt| tt.try_into().unwrap())
-                    .collect();
+                Translator::_sort_term_dictionary_entry_simple_data_mut(&mut entry.frequencies);
             }
 
             if entry.pronunciations.len() > 1 {
-                let mut sorted_pronunciations_as_term_type: Vec<TermType> = entry
-                    .pronunciations
-                    .iter()
-                    .map(|p| p.clone().into())
-                    .collect();
-
-                Translator::_sort_term_dictionary_entry_simple_data_mut(
-                    &mut sorted_pronunciations_as_term_type,
-                );
-                entry.pronunciations = sorted_pronunciations_as_term_type
-                    .into_iter()
-                    .map(|tt| tt.try_into().unwrap())
-                    .collect();
+                Translator::_sort_term_dictionary_entry_simple_data_mut(&mut entry.pronunciations);
             }
         });
         let with_user_facing_inflections =
@@ -349,7 +329,7 @@ impl Translator {
         } = opts;
 
         let text_replacements = Self::_get_translator_text_replacements(text_replacements_opts);
-        let mut exclude_dictionary_definitions: Option<IndexSet<String>> = None;
+        let mut exclude_dictionary_definitions: Option<FastIndexSet<String>> = None;
         if mode == FindTermsMode::Merge && !enabled_dictionary_map.contains_key(main_dictionary) {
             let new = FindTermDictionary {
                 index: enabled_dictionary_map.len(),
@@ -359,7 +339,7 @@ impl Translator {
                 use_deinflections: true,
             };
             enabled_dictionary_map.insert(main_dictionary.clone(), new);
-            exclude_dictionary_definitions = Some(IndexSet::new());
+            exclude_dictionary_definitions = Some(FastIndexSet::default());
             // safe
             exclude_dictionary_definitions
                 .as_mut()
@@ -383,7 +363,7 @@ impl Translator {
     }
 
     fn _get_translator_enabled_dictionary_map(opts: &ProfileOptions) -> TermEnabledDictionaryMap {
-        let mut enabled_dictionary_map: TermEnabledDictionaryMap = IndexMap::new();
+        let mut enabled_dictionary_map: TermEnabledDictionaryMap = FastIndexMap::default();
         for (_, dictionary) in &opts.dictionaries {
             if !dictionary.enabled {
                 continue;
@@ -572,14 +552,13 @@ impl Translator {
         });
     }
 
-    fn _flag_redundant_definition_tags(definitions: &mut Vec<TermDefinition>) {
+    fn _flag_redundant_definition_tags(definitions: &mut [TermDefinition]) {
         if definitions.is_empty() {
             return;
         }
 
-        let mut last_dictionary = None;
-        let mut last_part_of_speech = "".to_string();
-        let mut remove_categories_set: IndexSet<String> = IndexSet::new();
+        let mut last_dictionary: Option<String> = None;
+        let mut last_part_of_speech: Option<Vec<String>> = None;
 
         for TermDefinition {
             dictionary, tags, ..
@@ -587,28 +566,20 @@ impl Translator {
         {
             let tag_names_with_category =
                 Translator::_get_tag_names_with_category(tags, "partOfSpeech");
-            let part_of_speech = Translator::_create_map_key(&tag_names_with_category);
 
-            if last_dictionary.as_ref().is_some_and(|ld| *ld != dictionary) {
-                last_dictionary = Some(dictionary);
-                last_part_of_speech = "".into();
+            if last_dictionary.as_deref() != Some(dictionary.as_str()) {
+                last_dictionary = Some(dictionary.clone());
+                last_part_of_speech = None;
             }
 
-            if last_part_of_speech == part_of_speech {
-                remove_categories_set.insert("partOfSpeech".into());
-            } else {
-                last_part_of_speech = part_of_speech;
-            }
-
-            if !remove_categories_set.is_empty() {
-                tags.iter_mut().for_each(|tag| {
-                    if remove_categories_set.contains(&tag.category) {
+            if last_part_of_speech.as_ref() == Some(&tag_names_with_category) {
+                for tag in tags.iter_mut() {
+                    if tag.category == "partOfSpeech" {
                         tag.redundant = true;
                     }
-                });
-                // theres no need for this, it gets dropped
-                // after this if block
-                // remove_categories_set.clear();
+                }
+            } else {
+                last_part_of_speech = Some(tag_names_with_category);
             }
         }
     }
@@ -802,7 +773,7 @@ impl Translator {
         dictionary: &str,
         ascending: bool,
     ) {
-        let mut frequency_map: IndexMap<usize, i128> = IndexMap::new();
+        let mut frequency_map: FastHashMap<usize, i128> = FastHashMap::default();
         // Use .iter_mut() to get a mutable reference to each entry
         for entry in dictionary_entries.iter_mut() {
             let mut frequency_min = i128::MAX;
@@ -941,7 +912,8 @@ impl Translator {
         // no longer needed. Removing it simplifies the code and avoids confusion.
         // let mut all_items: Vec<TagTargetItem> = Vec::new();
 
-        let mut target_map: IndexMap<String, IndexMap<String, TagTargetItem>> = IndexMap::new();
+        let mut target_map: FastIndexMap<String, FastIndexMap<String, TagTargetItem>> =
+            FastIndexMap::default();
 
         // First pass: Populate target_map and also store references to the original `tags` vectors.
         // We need to store a reference to the `tags` Vec<String> from the original `TagExpansionTarget`
@@ -1149,12 +1121,13 @@ impl Translator {
         enabled_dictionary_map: &TermEnabledDictionaryMap,
         tag_aggregator: &mut TranslatorTagAggregator,
     ) {
-        let mut headword_map: IndexMap<String, IndexMap<String, Vec<TermMetaHeadword>>> =
-            IndexMap::new();
+        let mut headword_map: FastIndexMap<String, FastIndexMap<String, Vec<TermMetaHeadword>>> =
+            FastIndexMap::default();
         let mut headword_map_keys: IndexSet<String> = IndexSet::new();
         // In JS, headwordReadingMaps is an array of the inner maps.
         // We will populate this after the first loop to correctly capture all data.
-        let mut headword_reading_maps: Vec<IndexMap<String, Vec<TermMetaHeadword>>> = Vec::new();
+        let mut headword_reading_maps: Vec<FastIndexMap<String, Vec<TermMetaHeadword>>> =
+            Vec::new();
         for (entry_idx, dictionary_entry) in dictionary_entries.iter().enumerate() {
             let current_pronunciations = &dictionary_entry.pronunciations;
             let current_frequencies = &dictionary_entry.frequencies;
@@ -1163,7 +1136,7 @@ impl Translator {
                 let reading = &headword.reading;
                 let reading_map_for_term = headword_map.entry(term.clone()).or_insert_with(|| {
                     headword_map_keys.insert(term.clone());
-                    IndexMap::new()
+                    FastIndexMap::default()
                 });
                 let targets_for_reading = reading_map_for_term.entry(reading.clone()).or_default();
                 targets_for_reading.push(TermMetaHeadword {
@@ -1182,7 +1155,7 @@ impl Translator {
                 headword_reading_maps.push(inner_map.clone());
             } else {
                 // Should not happen if logic is correct
-                headword_reading_maps.push(IndexMap::new());
+                headword_reading_maps.push(FastIndexMap::default());
             }
         }
         if headword_map_keys.is_empty() {
@@ -1471,7 +1444,7 @@ impl Translator {
     // Corrected logic for _remove_excluded_definitions
     fn _remove_excluded_definitions(
         dictionary_entries: &mut Vec<InternalTermDictionaryEntry>,
-        exclude_dictionary_definitions: &IndexSet<String>,
+        exclude_dictionary_definitions: &FastIndexSet<String>,
     ) {
         dictionary_entries.retain_mut(|entry| {
             // Filter definitions and check if any were removed
@@ -1515,7 +1488,7 @@ impl Translator {
     }
 
     fn _remove_unused_headwords(dictionary_entry: &mut InternalTermDictionaryEntry) {
-        let mut remove_headword_indices: IndexSet<usize> = IndexSet::new();
+        let mut remove_headword_indices: FastHashSet<usize> = FastHashSet::default();
         // Initially, mark all headword indices for removal.
         for i in 0..dictionary_entry.headwords.len() {
             remove_headword_indices.insert(i);
@@ -1525,7 +1498,7 @@ impl Translator {
         // remove it from the `remove_headword_indices` set.
         for definition in &dictionary_entry.definitions {
             for &headword_index in &definition.headword_indices {
-                remove_headword_indices.shift_remove_full(&headword_index);
+                remove_headword_indices.remove(&headword_index);
             }
         }
         // If no headwords are marked for removal, there's nothing to do.
@@ -1533,7 +1506,7 @@ impl Translator {
             return;
         }
         // Create a map to store the remapping of old indices to new indices.
-        let mut index_remap: IndexMap<usize, usize> = IndexMap::new();
+        let mut index_remap: FastHashMap<usize, usize> = FastHashMap::default();
         let mut new_headwords: Vec<TermHeadword> = Vec::new();
         let mut current_new_index = 0;
         // Iterate through the original headwords along with their original indices.
@@ -1588,7 +1561,7 @@ impl Translator {
     /// * `index_remap`: A map where the key is the old headword index and the value is the new headword index.
     fn _update_term_headword_indices_mut(
         terms: &mut Vec<TermType>,
-        index_remap: &IndexMap<usize, usize>,
+        index_remap: &FastHashMap<usize, usize>,
     ) {
         terms.retain_mut(|term_type| {
             match term_type {
@@ -1628,7 +1601,7 @@ impl Translator {
     }
     fn _remove_tag_groups_with_dictionary_mut(
         array: &mut [impl HasTags],
-        exclude_dictionary_definitions: &IndexSet<String>,
+        exclude_dictionary_definitions: &FastIndexSet<String>,
     ) {
         for item in array {
             Translator::_remove_tag_items_with_dictionary(
@@ -1640,7 +1613,7 @@ impl Translator {
     /// In JS: `_removeArrayItemsWithDictionary2`
     fn _remove_tag_items_with_dictionary(
         tags: &mut Vec<DictionaryTag>,
-        exclude_dictionary_definitions: &IndexSet<String>,
+        exclude_dictionary_definitions: &FastIndexSet<String>,
     ) -> bool {
         let original_len = tags.len();
         tags.retain(|tag| {
@@ -1649,14 +1622,14 @@ impl Translator {
         original_len != tags.len()
     }
     fn _has_any<'b, T: PartialEq + Eq + Hash + 'b, U: std::iter::Iterator<Item = &'b T>>(
-        set: &IndexSet<T>,
+        set: &FastIndexSet<T>,
         mut values: U,
     ) -> bool {
         values.any(|v| set.contains(v))
     }
     fn _remove_array_items_with_dictionary(
         terms: &[TermType],
-        exclude_dictionary_definitions: &IndexSet<String>,
+        exclude_dictionary_definitions: &FastIndexSet<String>,
     ) -> Vec<TermType> {
         terms
             .iter()
@@ -1686,9 +1659,9 @@ impl Translator {
         let mut sequence_list: Vec<GenericQueryRequest> = Vec::new();
         let mut grouped_dictionary_entries: Vec<DictionaryEntryGroup> = Vec::new();
         // Maps sequence (i128) to the index in `grouped_dictionary_entries` vector
-        let mut grouped_dictionary_entries_map: IndexMap<i128, usize> = IndexMap::new();
-        let mut ungrouped_dictionary_entries_map: IndexMap<String, InternalTermDictionaryEntry> =
-            IndexMap::new();
+        let mut grouped_dictionary_entries_map: FastHashMap<i128, usize> = FastHashMap::default();
+        let mut ungrouped_dictionary_entries_map: FastIndexMap<String, InternalTermDictionaryEntry> =
+            FastIndexMap::default();
         for dictionary_entry in dictionary_entries_input {
             // dictionary_entry is &InternalTermDictionaryEntry
             if let Some(first_definition) = dictionary_entry.definitions.first() {
@@ -1703,7 +1676,7 @@ impl Translator {
                             Some(index) => index,
                             None => {
                                 let new_group = DictionaryEntryGroup {
-                                    ids: IndexSet::new(),
+                                    ids: FastHashSet::default(),
                                     dictionary_entries: Vec::new(),
                                 };
                                 grouped_dictionary_entries.push(new_group);
@@ -1788,7 +1761,7 @@ impl Translator {
         &self,
         language: &str,
         grouped_dictionary_entries: &mut [DictionaryEntryGroup],
-        ungrouped_dictionary_entries_map: &mut IndexMap<String, InternalTermDictionaryEntry>,
+        ungrouped_dictionary_entries_map: &mut FastIndexMap<String, InternalTermDictionaryEntry>,
         enabled_dictionary_map: &TermEnabledDictionaryMap,
         secondary_search_dictionary_map: &TermEnabledDictionaryMap,
         tag_aggregator: &mut TranslatorTagAggregator,
@@ -1809,7 +1782,8 @@ impl Translator {
 
         // Reset and rebuild term_list and its parallel association list
         let mut target_list_data: Vec<Vec<usize>> = Vec::new(); // Stores indices of groups from `grouped_dictionary_entries`
-        let mut key_to_term_list_idx_map: IndexMap<String, usize> = IndexMap::new();
+        let mut key_to_term_list_idx_map: FastHashMap<(String, String), usize> =
+            FastHashMap::default();
         for (group_idx, group) in grouped_dictionary_entries.iter().enumerate() {
             for dictionary_entry in &group.dictionary_entries {
                 let headword = dictionary_entry.headwords.first().unwrap_or_else(|| {
@@ -1821,8 +1795,7 @@ impl Translator {
                 let reading = &headword.reading;
                 let normalized_reading =
                     Translator::_get_or_default_normalized_reading(reading_normalizer, reading);
-                let key =
-                    Translator::_create_map_key(&(term.as_str(), normalized_reading.as_str()));
+                let key = (term.clone(), normalized_reading);
                 if let Some(&existing_term_idx) = key_to_term_list_idx_map.get(&key) {
                     // Term/reading already in term_list. Add current group_idx if not already present.
                     if !target_list_data[existing_term_idx].contains(&group_idx) {
@@ -1835,13 +1808,13 @@ impl Translator {
                         term: term.clone(),
                         reading: reading.clone(),
                     });
-                    key_to_term_list_idx_map.insert(key.clone(), new_term_idx);
+                    key_to_term_list_idx_map.insert(key, new_term_idx);
                     target_list_data.push(vec![group_idx]);
                 }
             }
         }
         // Group unsequenced dictionary entries with sequenced entries that have a matching [term, reading].
-        let mut ids_to_remove_from_ungrouped: IndexSet<String> = IndexSet::new();
+        let mut ids_to_remove_from_ungrouped: FastHashSet<String> = FastHashSet::default();
         for (id, dictionary_entry) in ungrouped_dictionary_entries_map.iter() {
             let headword = dictionary_entry.headwords.first().unwrap_or_else(|| {
                 panic!(
@@ -1852,7 +1825,7 @@ impl Translator {
             let reading = &headword.reading;
             let normalized_reading =
                 Translator::_get_or_default_normalized_reading(reading_normalizer, reading);
-            let key = Translator::_create_map_key(&(term.as_str(), normalized_reading.as_str()));
+            let key = (term.clone(), normalized_reading);
             // Check if this term/reading key exists in our `key_to_term_list_idx_map`,
             // which means it's associated with one or more original groups.
             if let Some(&term_idx_in_list) = key_to_term_list_idx_map.get(&key) {
@@ -1960,7 +1933,7 @@ impl Translator {
     fn _add_related_dictionary_entries(
         &self,
         grouped_dictionary_entries: &mut [DictionaryEntryGroup],
-        ungrouped_dictionary_entries_map: &mut IndexMap<String, InternalTermDictionaryEntry>,
+        ungrouped_dictionary_entries_map: &mut FastIndexMap<String, InternalTermDictionaryEntry>,
         sequence_list: Vec<GenericQueryRequest>,
         enabled_dictionary_map: &TermEnabledDictionaryMap,
         tag_aggregator: &mut TranslatorTagAggregator,
@@ -1982,7 +1955,7 @@ impl Translator {
                 ids,
                 dictionary_entries,
             } = &mut grouped_dictionary_entries[*index];
-            if ids.has(id) {
+            if ids.contains(id) {
                 continue;
             }
             let dictionary_entry =
@@ -2025,7 +1998,10 @@ impl Translator {
         tag_aggregator: &mut TranslatorTagAggregator,
         primary_reading: &str,
     ) -> Vec<InternalTermDictionaryEntry> {
-        let mut groups: IndexMap<String, Vec<InternalTermDictionaryEntry>> = IndexMap::new();
+        let mut groups: FastIndexMap<
+            (String, String, Vec<InternalInflectionRuleChainCandidate>),
+            Vec<InternalTermDictionaryEntry>,
+        > = FastIndexMap::default();
         let reading_normalizer = self.reading_normalizers.get(language);
         for dictionary_entry in dictionary_entries {
             let InternalTermDictionaryEntry {
@@ -2041,11 +2017,11 @@ impl Translator {
             });
             let normalized_reading =
                 Translator::_get_or_default_normalized_reading(reading_normalizer, reading);
-            let key = Translator::_create_map_key(&(
-                term,
+            let key = (
+                term.clone(),
                 normalized_reading,
-                inflection_rule_chain_candidates,
-            ));
+                inflection_rule_chain_candidates.clone(),
+            );
             groups
                 .entry(key)
                 .or_default()
@@ -2087,7 +2063,7 @@ impl Translator {
         // Headwords are generated before sorting,
         // so that the order of dictionaryEntries can be maintained
         let mut definition_entries = vec![];
-        let mut headwords: IndexMap<String, TermHeadword> = IndexMap::new();
+        let mut headwords: FastIndexMap<(String, String), TermHeadword> = FastIndexMap::default();
         dictionary_entries.iter().for_each(|dictionary_entry| {
             let headword_index_map = self._add_term_headwords(
                 language,
@@ -2112,9 +2088,9 @@ impl Translator {
         let mut max_original_text_length = 0;
         let mut is_primary = false;
         let mut definitions: Vec<TermDefinition> = vec![];
-        let mut definitions_map: Option<IndexMap<String, TermDefinition>> =
+        let mut definitions_map: Option<FastIndexMap<(String, Vec<TermGlossaryContentGroup>), usize>> =
             match check_duplicate_definitions {
-                true => Some(IndexMap::new()),
+                true => Some(FastIndexMap::default()),
                 false => None,
             };
         let mut inflections: Option<Vec<InternalInflectionRuleChainCandidate>> = None;
@@ -2169,7 +2145,7 @@ impl Translator {
                 );
             }
         }
-        let headwords_array: Vec<TermHeadword> = headwords.values().cloned().collect();
+        let headwords_array: Vec<TermHeadword> = headwords.into_values().collect();
         let mut source_term_exact_match_count = 0;
         let mut match_primary_reading = false;
         for headword in &headwords_array {
@@ -2233,7 +2209,7 @@ impl Translator {
 
     fn _add_term_definitions(
         definitions: &mut Vec<TermDefinition>,
-        definitions_map: &mut IndexMap<String, TermDefinition>,
+        definitions_map: &mut FastIndexMap<(String, Vec<TermGlossaryContentGroup>), usize>,
         new_definitions: &[TermDefinition],
         headword_index_map: &[usize],
         tag_aggregator: &mut TranslatorTagAggregator,
@@ -2253,13 +2229,14 @@ impl Translator {
                 entries,
                 frequency_order: _,
             } = new_definition;
-            let key = Translator::_create_map_key(&(dictionary, entries));
-            let mut definition = definitions_map.get(&key).cloned();
-            if let Some(ref mut definition) = definition {
+            let key = (dictionary.clone(), entries.clone());
+            let def_idx = if let Some(&existing_idx) = definitions_map.get(&key) {
+                let definition = &mut definitions[existing_idx];
                 if *is_primary {
                     definition.is_primary = true;
                 }
                 Translator::_add_unique_simple(&mut definition.sequences, sequences);
+                existing_idx
             } else {
                 let TermDefinition {
                     id,
@@ -2275,8 +2252,9 @@ impl Translator {
                     tags: _,
                     entries,
                 } = new_definition.clone();
+                let def_idx = definitions.len();
                 let new_def = Translator::_create_term_definition(
-                    definitions.len(),
+                    def_idx,
                     vec![],
                     dictionary,
                     dictionary_index,
@@ -2288,17 +2266,14 @@ impl Translator {
                     vec![],
                     entries,
                 );
-                definitions.push(new_def.clone());
-                definitions_map.insert(key, new_def.clone());
-                definition = Some(new_def);
-            }
-            // definition is Some after this point, so unwrap() is safe
-            // merge tags doesn't mutate the passed in values so we can save it here cloned
-            let definition_ref = definition.as_mut().unwrap();
-            let definition_headword_indices: &mut Vec<usize> = &mut definition_ref.headword_indices;
+                definitions.push(new_def);
+                definitions_map.insert(key, def_idx);
+                def_idx
+            };
+            let definition_ref = &mut definitions[def_idx];
             for headword_index in headword_indices {
                 Translator::_add_unique_term_headword_index(
-                    definition_headword_indices,
+                    &mut definition_ref.headword_indices,
                     headword_index_map[*headword_index],
                 );
             }
@@ -2315,7 +2290,7 @@ impl Translator {
     fn _add_term_headwords(
         &self,
         language: &str,
-        headwords_map: &mut IndexMap<String, TermHeadword>,
+        headwords_map: &mut FastIndexMap<(String, String), TermHeadword>,
         headwords: &[TermHeadword],
         tag_aggregator: &mut TranslatorTagAggregator,
     ) -> Vec<usize> {
@@ -2333,7 +2308,7 @@ impl Translator {
                 let reading_normalizer_opt = self.reading_normalizers.get(language);
                 let normalized_reading =
                     Translator::_get_or_default_normalized_reading(reading_normalizer_opt, reading);
-                let key = Translator::_create_map_key(&(term, normalized_reading));
+                let key = (term.clone(), normalized_reading);
                 let new_hw_potential_index = headwords_map.len();
                 let map_hw_ref_mut = headwords_map.entry(key).or_insert_with(|| {
                     Translator::_create_term_headword(
@@ -2361,12 +2336,22 @@ impl Translator {
     where
         T: Eq + Hash + Clone,
     {
-        let mut existing_items_set: IndexSet<T> = list.iter().cloned().collect();
-        new_items.iter().for_each(|item| {
-            if existing_items_set.insert(item.clone()) {
-                list.push(item.clone());
+        if list.len() + new_items.len() <= 16 {
+            for item in new_items {
+                if !list.contains(item) {
+                    list.push(item.clone());
+                }
             }
-        });
+            return;
+        }
+        let mut existing_items_set: FastHashSet<&T> = list.iter().collect();
+        let mut to_push = Vec::new();
+        for item in new_items {
+            if existing_items_set.insert(item) {
+                to_push.push(item.clone());
+            }
+        }
+        list.extend(to_push);
     }
     fn _add_unique_sources(sources: &mut Vec<TermSource>, new_sources: &[TermSource]) {
         if new_sources.is_empty() {
@@ -2404,10 +2389,6 @@ impl Translator {
             }
         });
     }
-    fn _create_map_key(v: &(impl Serialize + std::fmt::Debug)) -> String {
-        serde_json::to_string(v)
-            .unwrap_or_else(|e| panic!("could not serialize {v:?} to map key: {e}"))
-    }
     fn _get_dictionary_entries(
         deinflections: &[DatabaseDeinflection],
         enabled_dictionary_map: &FindTermDictionaryMap,
@@ -2416,7 +2397,7 @@ impl Translator {
     ) -> FindInternalTermsResult {
         let mut original_text_length = 0;
         let mut dictionary_entries: Vec<InternalTermDictionaryEntry> = vec![];
-        let mut ids: IndexSet<String> = IndexSet::new();
+        let mut ids: FastHashSet<String> = FastHashSet::default();
         for deinflection in deinflections {
             let DatabaseDeinflection {
                 database_entries,
@@ -2564,7 +2545,7 @@ impl Translator {
             return false;
         }
 
-        let mut frequency_counter = IndexMap::new();
+        let mut frequency_counter = FastHashMap::default();
 
         for element_ref in x {
             *frequency_counter.entry(element_ref.as_ref()).or_insert(0) += 1;
@@ -2948,11 +2929,12 @@ impl Translator {
                                 } else {
                                     InflectionSource::Both
                                 };
-                                let inflection_rule_chain_candidates: Vec<String> = alg_inflections
-                                    .iter()
-                                    .cloned()
-                                    .chain(inflection_rules.iter().map(|rule| rule.to_string()))
-                                    .collect();
+                                let inflection_rule_chain_candidates: SmallVec<[CompactString; 4]> =
+                                    alg_inflections
+                                        .iter()
+                                        .cloned()
+                                        .chain(inflection_rules.iter().map(|rule| CompactString::from(rule.as_str())))
+                                        .collect();
                                 InternalInflectionRuleChainCandidate {
                                     source,
                                     inflection_rules: inflection_rule_chain_candidates,
@@ -2994,7 +2976,7 @@ impl Translator {
         let PreAndPostProcessorsWithId { pre, post } = processors_for_lang;
         let mut db_deinflections: Vec<DatabaseDeinflection> = Vec::new();
         // for reusing text processor's outputs
-        let mut source_cache = IndexMap::new();
+        let mut source_cache = FastIndexMap::default();
         let mut raw_source = text.to_string();
         while !raw_source.is_empty() {
             let text_replacements = Translator::_get_text_replacement_variants(opts);
@@ -3026,26 +3008,27 @@ impl Translator {
                                 source: InflectionSource::Algorithm,
                                 inflection_rules: trace
                                     .iter()
-                                    .map(|frame| frame.transform.clone())
+                                    .map(|frame| CompactString::from(frame.transform.as_ref()))
                                     .collect(),
                             };
                         // every combination of preprocessor rule candidates
                         // and postprocessor rule candidates
-                        let text_processor_rule_chain_candidates: Vec<Vec<String>> =
-                            preprocessor_rule_chain_candidates
-                                .iter()
-                                .flat_map(|pre_candidate_slice| {
-                                    postprocessor_rule_chain_candidates.iter().map(
-                                        move |post_candidate_slice| {
-                                            pre_candidate_slice
-                                                .iter()
-                                                .cloned()
-                                                .chain(post_candidate_slice.iter().cloned())
-                                                .collect::<Vec<String>>()
-                                        },
-                                    )
-                                })
-                                .collect();
+                        let text_processor_rule_chain_candidates: Vec<
+                            TextProcessorRuleChainCandidate,
+                        > = preprocessor_rule_chain_candidates
+                            .iter()
+                            .flat_map(|pre_candidate_slice| {
+                                postprocessor_rule_chain_candidates.iter().map(
+                                    move |post_candidate_slice| {
+                                        pre_candidate_slice
+                                            .iter()
+                                            .cloned()
+                                            .chain(post_candidate_slice.iter().cloned())
+                                            .collect::<TextProcessorRuleChainCandidate>()
+                                    },
+                                )
+                            })
+                            .collect();
                         let new_deinflection = Translator::_create_deinflection(
                             &raw_source,
                             &source,
@@ -3073,14 +3056,17 @@ impl Translator {
         text_replacements: FindTermsTextReplacements,
         text_cache: &mut TextCache,
     ) -> VariantAndTextProcessorRuleChainCandidatesMap {
-        let mut variants_map: VariantAndTextProcessorRuleChainCandidatesMap = IndexMap::new();
-        variants_map.insert(text.to_string(), vec![vec![]]);
+        let mut variants_map: VariantAndTextProcessorRuleChainCandidatesMap =
+            FastIndexMap::default();
+        variants_map.insert(text.to_string(), vec![SmallVec::new()]);
         for (id, replacement) in text_replacements.iter().enumerate() {
             let Some(replacement) = replacement else {
                 continue;
             };
             let k = Translator::_apply_text_replacements(text, replacement);
-            let v = vec![vec![format!("Text Replacement {id}")]];
+            let v = vec![smallvec::smallvec![CompactString::from(format!(
+                "Text Replacement {id}"
+            ))]];
             variants_map.insert(k, v);
         }
         for processor in text_processors {
@@ -3089,7 +3075,7 @@ impl Translator {
                 options, process, ..
             } = processor;
             let mut new_variants_map: VariantAndTextProcessorRuleChainCandidatesMap =
-                IndexMap::new();
+                FastIndexMap::default();
             for variant in variants_map.iter() {
                 let (variant, current_preprocessor_rule_chain_candidates) = variant;
                 for opt in options.iter() {
@@ -3100,36 +3086,23 @@ impl Translator {
                         opt.clone(),
                         *process,
                     );
-                    let existing_candidates = new_variants_map.get(&processed);
-                    let mapped_current_preprocessor_rule_chain_candidates: Vec<Vec<String>> =
-                        current_preprocessor_rule_chain_candidates
-                            .clone()
-                            .into_iter()
-                            .map(|mut candidate: Vec<String>| {
-                                candidate.push(id.to_string());
-                                candidate
-                            })
-                            .collect();
                     // ignore if applying text_processor !change source
                     if processed == *variant {
-                        if let Some(existing_candidates) = existing_candidates {
-                            new_variants_map.insert(processed, existing_candidates.clone());
-                        } else {
-                            new_variants_map.insert(
-                                processed,
-                                current_preprocessor_rule_chain_candidates.clone(),
-                            );
-                        }
-                    } else if let Some(existing_candidates) = existing_candidates {
-                        let concat = existing_candidates
-                            .clone()
-                            .into_iter()
-                            .chain(mapped_current_preprocessor_rule_chain_candidates.into_iter())
-                            .collect();
-                        new_variants_map.insert(processed, concat);
-                    } else {
                         new_variants_map
-                            .insert(processed, mapped_current_preprocessor_rule_chain_candidates);
+                            .entry(processed)
+                            .or_insert_with(|| current_preprocessor_rule_chain_candidates.clone());
+                    } else {
+                        let mapped = current_preprocessor_rule_chain_candidates
+                            .iter()
+                            .map(|candidate| {
+                                let mut c = candidate.clone();
+                                c.push(CompactString::from(*id));
+                                c
+                            });
+                        new_variants_map
+                            .entry(processed)
+                            .or_default()
+                            .extend(mapped);
                     }
                 }
             }
@@ -3153,8 +3126,8 @@ impl Translator {
 
         // Step 1: Group mutable references to the original deinflections by their term.
         // This is the equivalent of JS `_groupDeinflectionsByTerm` but for mutable Rust.
-        let mut unique_deinflections_map: IndexMap<String, Vec<&mut DatabaseDeinflection>> =
-            IndexMap::new();
+        let mut unique_deinflections_map: FastIndexMap<String, Vec<&mut DatabaseDeinflection>> =
+            FastIndexMap::default();
         for deinflection in deinflections.iter_mut() {
             // Do not process empty strings.
             if deinflection.deinflected_text.is_empty() {
@@ -3258,8 +3231,8 @@ impl Translator {
     /// this might be incorrect based on the javascript function
     fn _group_deinflections_by_term(
         deinflections: &[DatabaseDeinflection],
-    ) -> IndexMap<String, Vec<DatabaseDeinflection>> {
-        let mut result: IndexMap<String, Vec<DatabaseDeinflection>> = IndexMap::new();
+    ) -> FastIndexMap<String, Vec<DatabaseDeinflection>> {
+        let mut result: FastIndexMap<String, Vec<DatabaseDeinflection>> = FastIndexMap::default();
         for deinflection in deinflections {
             let key = deinflection.deinflected_text.clone();
             result.entry(key).or_default().push(deinflection.clone());
@@ -3384,7 +3357,7 @@ pub struct TagGroup {
     tag_names: Vec<String>,
 }
 
-pub type TagCache = IndexMap<String, Option<DatabaseTag>>;
+pub type TagCache = FastIndexMap<String, Option<DatabaseTag>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TagTargetItem {
@@ -3404,7 +3377,7 @@ struct TagExpansionTarget {
 
 #[derive(Clone, Debug, Default)]
 struct TranslatorTagAggregator {
-    tag_expansion_target_map: IndexMap<Vec<DictionaryTag>, Vec<TagGroup>>,
+    tag_expansion_target_map: FastIndexMap<Vec<DictionaryTag>, Vec<TagGroup>>,
 }
 impl TranslatorTagAggregator {
     /// Adds tags to a specific dictionary group associated with a primary list of tags.
@@ -3636,6 +3609,34 @@ impl IsTermType for TermType {
         }
     }
 }
+impl IsTermType for TermFrequency {
+    fn dictionary_and_alias(&self) -> (&str, &str) {
+        (&self.dictionary, &self.dictionary_alias)
+    }
+    fn dictionary_index(&self) -> usize {
+        self.dictionary_index
+    }
+    fn index(&self) -> usize {
+        self.index
+    }
+    fn _get_ipa_or_freq_headword_index(&self) -> Option<usize> {
+        Some(self.headword_index)
+    }
+}
+impl IsTermType for TermPronunciation {
+    fn dictionary_and_alias(&self) -> (&str, &str) {
+        (&self.dictionary, &self.dictionary_alias)
+    }
+    fn dictionary_index(&self) -> usize {
+        self.dictionary_index
+    }
+    fn index(&self) -> usize {
+        self.index
+    }
+    fn _get_ipa_or_freq_headword_index(&self) -> Option<usize> {
+        Some(self.headword_index)
+    }
+}
 impl TryFrom<TermType> for TermFrequency {
     type Error = TermTypeError;
     fn try_from(value: TermType) -> Result<Self, Self::Error> {
@@ -3673,8 +3674,8 @@ impl TryFrom<TermType> for TermPronunciation {
     }
 }
 
-pub type TermEnabledDictionaryMap = IndexMap<String, FindTermDictionary>;
-pub type KanjiEnabledDictionaryMap = IndexMap<String, FindKanjiDictionary>;
+pub type TermEnabledDictionaryMap = FastIndexMap<String, FindTermDictionary>;
+pub type KanjiEnabledDictionaryMap = FastIndexMap<String, FindKanjiDictionary>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnabledDictionaryMapType<'a> {
     Term(&'a TermEnabledDictionaryMap),
@@ -3705,8 +3706,8 @@ pub struct FindTermsResult {
     pub original_text_length: i128,
 }
 
-pub type TextProcessorMap = IndexMap<&'static str, PreAndPostProcessorsWithId>;
-pub type ReadingNormalizerMap = IndexMap<&'static str, ReadingNormalizer>;
+pub type TextProcessorMap = FastIndexMap<&'static str, PreAndPostProcessorsWithId>;
+pub type ReadingNormalizerMap = FastIndexMap<&'static str, ReadingNormalizer>;
 #[derive(thiserror::Error, Debug)]
 pub enum TranslatorError {
     #[error("Unsupported Language: {0}")]
@@ -3722,3 +3723,309 @@ struct TermMetaHeadword {
 
 // never used
 //type TermMetaHeadwordMap = IndexMap<String, IndexMap<String, Vec<TermMetaHeadword>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compact_str::CompactString;
+    use deinflector::language_d::{TextProcessor, TextProcessorSetting, TextProcessorWithId};
+    use smallvec::smallvec;
+
+    fn make_pos_tag(name: &str, category: &str) -> DictionaryTag {
+        DictionaryTag {
+            name: name.to_string(),
+            category: category.to_string(),
+            order: 0,
+            score: 0,
+            content: vec![],
+            dictionaries: vec![],
+            redundant: false,
+        }
+    }
+
+    fn make_def(
+        dictionary: &str,
+        id: &str,
+        html: &str,
+        sequences: Vec<i128>,
+        headword_indices: Vec<usize>,
+        is_primary: bool,
+        tags: Vec<DictionaryTag>,
+    ) -> TermDefinition {
+        TermDefinition {
+            id: id.to_string(),
+            index: 0,
+            headword_indices,
+            dictionary: dictionary.to_string(),
+            dictionary_index: 0,
+            dictionary_alias: dictionary.to_string(),
+            score: 0,
+            frequency_order: 0,
+            sequences,
+            is_primary,
+            tags,
+            entries: vec![TermGlossaryContentGroup {
+                html: CompactString::from(html),
+            }],
+        }
+    }
+
+    #[test]
+    fn flag_redundant_definition_tags_resets_on_change_or_new_dictionary() {
+        let mut defs = vec![
+            make_def(
+                "DictA",
+                "1",
+                "one",
+                vec![1],
+                vec![0],
+                true,
+                vec![make_pos_tag("v1", "partOfSpeech"), make_pos_tag("note", "misc")],
+            ),
+            // Same dict & same POS -> POS tag becomes redundant, misc stays non-redundant
+            make_def(
+                "DictA",
+                "2",
+                "two",
+                vec![2],
+                vec![0],
+                true,
+                vec![make_pos_tag("v1", "partOfSpeech"), make_pos_tag("note", "misc")],
+            ),
+            // Same dict & different POS -> not redundant
+            make_def(
+                "DictA",
+                "3",
+                "three",
+                vec![3],
+                vec![0],
+                true,
+                vec![make_pos_tag("n", "partOfSpeech")],
+            ),
+            // Different dict & same POS ("n") -> reset for new dict, not redundant
+            make_def(
+                "DictB",
+                "4",
+                "four",
+                vec![4],
+                vec![0],
+                true,
+                vec![make_pos_tag("n", "partOfSpeech")],
+            ),
+            // Same DictB & same POS ("n") -> redundant
+            make_def(
+                "DictB",
+                "5",
+                "five",
+                vec![5],
+                vec![0],
+                true,
+                vec![make_pos_tag("n", "partOfSpeech")],
+            ),
+        ];
+
+        Translator::_flag_redundant_definition_tags(&mut defs);
+
+        assert!(!defs[0].tags[0].redundant);
+        assert!(!defs[0].tags[1].redundant);
+        assert!(defs[1].tags[0].redundant);
+        assert!(!defs[1].tags[1].redundant);
+        assert!(!defs[2].tags[0].redundant);
+        assert!(!defs[3].tags[0].redundant);
+        assert!(defs[4].tags[0].redundant);
+    }
+
+    #[test]
+    fn sort_term_dictionary_entry_simple_data_mut_sorts_frequencies_and_pronunciations_in_place() {
+        let mut frequencies = vec![
+            TermFrequency {
+                index: 1,
+                headword_index: 1,
+                dictionary: "F".into(),
+                dictionary_index: 0,
+                dictionary_alias: "F".into(),
+                has_reading: true,
+                frequency: 100,
+                display_value: None,
+                display_value_parsed: false,
+            },
+            TermFrequency {
+                index: 2,
+                headword_index: 0,
+                dictionary: "F2".into(),
+                dictionary_index: 1,
+                dictionary_alias: "F2".into(),
+                has_reading: true,
+                frequency: 200,
+                display_value: None,
+                display_value_parsed: false,
+            },
+            TermFrequency {
+                index: 0,
+                headword_index: 0,
+                dictionary: "F".into(),
+                dictionary_index: 0,
+                dictionary_alias: "F".into(),
+                has_reading: true,
+                frequency: 50,
+                display_value: None,
+                display_value_parsed: false,
+            },
+        ];
+
+        Translator::_sort_term_dictionary_entry_simple_data_mut(&mut frequencies);
+        assert_eq!(frequencies[0].frequency, 50);
+        assert_eq!(frequencies[1].frequency, 200);
+        assert_eq!(frequencies[2].frequency, 100);
+
+        let mut pronunciations = vec![
+            TermPronunciation {
+                index: 2,
+                headword_index: 0,
+                dictionary: "P".into(),
+                dictionary_index: 1,
+                dictionary_alias: "P".into(),
+                pronunciations: vec![],
+            },
+            TermPronunciation {
+                index: 0,
+                headword_index: 0,
+                dictionary: "P0".into(),
+                dictionary_index: 0,
+                dictionary_alias: "P0".into(),
+                pronunciations: vec![],
+            },
+            TermPronunciation {
+                index: 1,
+                headword_index: 1,
+                dictionary: "P0".into(),
+                dictionary_index: 0,
+                dictionary_alias: "P0".into(),
+                pronunciations: vec![],
+            },
+        ];
+
+        Translator::_sort_term_dictionary_entry_simple_data_mut(&mut pronunciations);
+        assert_eq!(pronunciations[0].index, 0);
+        assert_eq!(pronunciations[1].index, 2);
+        assert_eq!(pronunciations[2].index, 1);
+    }
+
+    #[test]
+    fn add_term_definitions_deduplicates_and_mutates_in_place() {
+        let mut definitions = Vec::new();
+        let mut definitions_map = FastIndexMap::default();
+        let mut tag_aggregator = TranslatorTagAggregator::default();
+
+        let batch1 = vec![make_def(
+            "JMdict",
+            "id1",
+            "to eat",
+            vec![10],
+            vec![0],
+            false,
+            vec![],
+        )];
+        Translator::_add_term_definitions(
+            &mut definitions,
+            &mut definitions_map,
+            &batch1,
+            &[2, 5],
+            &mut tag_aggregator,
+        );
+
+        let batch2 = vec![
+            // Duplicate (dictionary, entries): merges is_primary, sequences, and mapped headword_indices
+            make_def("JMdict", "id2", "to eat", vec![10, 20], vec![1], true, vec![]),
+            // Distinct entries: appended separately
+            make_def("JMdict", "id3", "to consume", vec![30], vec![0], false, vec![]),
+        ];
+        Translator::_add_term_definitions(
+            &mut definitions,
+            &mut definitions_map,
+            &batch2,
+            &[2, 5],
+            &mut tag_aggregator,
+        );
+
+        assert_eq!(definitions.len(), 2);
+        assert!(definitions[0].is_primary);
+        assert_eq!(definitions[0].sequences, vec![10, 20]);
+        assert_eq!(definitions[0].headword_indices, vec![2, 5]);
+        assert_eq!(definitions[1].headword_indices, vec![2]);
+    }
+
+    #[test]
+    fn add_unique_simple_preserves_order_for_small_and_large_slices() {
+        let mut small = vec![1, 2, 3];
+        Translator::_add_unique_simple(&mut small, &[2, 4, 1, 5, 4]);
+        assert_eq!(small, vec![1, 2, 3, 4, 5]);
+
+        let mut large: Vec<usize> = (0..12).collect();
+        let more: Vec<usize> = (8..20).collect();
+        Translator::_add_unique_simple(&mut large, &more);
+        assert_eq!(large, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn get_text_variants_skips_noop_rule_chains_and_merges_mutations() {
+        fn maybe_lower(text: &str, setting: TextProcessorSetting) -> String {
+            match setting {
+                TextProcessorSetting::Bool(true) => text.to_lowercase(),
+                _ => text.to_string(),
+            }
+        }
+        fn strip_bang(text: &str, setting: TextProcessorSetting) -> String {
+            match setting {
+                TextProcessorSetting::Bool(true) => text.trim_end_matches('!').to_string(),
+                _ => text.to_string(),
+            }
+        }
+
+        const OPTS: [TextProcessorSetting; 2] =
+            [TextProcessorSetting::Bool(false), TextProcessorSetting::Bool(true)];
+        let processors = [
+            TextProcessorWithId {
+                id: "lower",
+                processor: TextProcessor {
+                    name: "Lower",
+                    description: "",
+                    options: &OPTS,
+                    process: maybe_lower,
+                },
+            },
+            TextProcessorWithId {
+                id: "stripBang",
+                processor: TextProcessor {
+                    name: "Strip Bang",
+                    description: "",
+                    options: &OPTS,
+                    process: strip_bang,
+                },
+            },
+        ];
+
+        let mut cache = TextCache::default();
+        let variants = Translator::_get_text_variants("Test!", &processors, vec![], &mut cache);
+
+        // Unchanged variant must carry an empty rule chain
+        assert_eq!(
+            variants.get("Test!").unwrap(),
+            &vec![TextProcessorRuleChainCandidate::new()]
+        );
+        // Only lowercased keeps ["lower"]
+        let lower_only: Vec<TextProcessorRuleChainCandidate> =
+            vec![smallvec![CompactString::from("lower")]];
+        assert_eq!(variants.get("test!").unwrap(), &lower_only);
+        // Only stripped keeps ["stripBang"]
+        let strip_only: Vec<TextProcessorRuleChainCandidate> =
+            vec![smallvec![CompactString::from("stripBang")]];
+        assert_eq!(variants.get("Test").unwrap(), &strip_only);
+        // Both applied yields ["lower", "stripBang"]
+        let both: Vec<TextProcessorRuleChainCandidate> = vec![smallvec![
+            CompactString::from("lower"),
+            CompactString::from("stripBang")
+        ]];
+        assert_eq!(variants.get("test").unwrap(), &both);
+    }
+}

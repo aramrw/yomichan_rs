@@ -109,6 +109,11 @@ pub mod translator;
 /// Utility types, custom errors, and test helpers.
 pub mod utils;
 
+pub type FastHashMap<K, V> = rapidhash::RapidHashMap<K, V>;
+pub type FastHashSet<T> = rapidhash::RapidHashSet<T>;
+pub type FastIndexMap<K, V> = indexmap::IndexMap<K, V, rapidhash::fast::RandomState>;
+pub type FastIndexSet<T> = indexmap::IndexSet<T, rapidhash::fast::RandomState>;
+
 use backend::Backend;
 use database::dictionary_database::DictionaryDatabase;
 use std::path::{Path, PathBuf};
