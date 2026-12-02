@@ -12,7 +12,7 @@ keywords = ["yomichan", "yomitan", "yomichan_rs", "language"]
 [dependencies]
 # custom crates
 deinflector = { version = "0.0.13", path = "../deinflector" }
-yomichan_importer = { version = "0.0.2", path = "../importer", features = ["full", "trace"] }
+yomichan_importer = { version = "0.0.3", path = "../importer", features = ["full", "trace"] }
 anki_direct = { version = "0.1.1", path = "../anki_direct", features = [
 	"cache",
 ] }
