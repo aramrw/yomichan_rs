@@ -10,7 +10,7 @@ use serde_with::{serde_as, NoneAsEmptyString};
 use indexmap::{IndexMap, IndexSet};
 use native_model::{decode, native_model};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Arc;
 
 use log;
@@ -471,17 +471,61 @@ impl DictionaryDatabase {
             PRAGMA synchronous = OFF;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -200000;
+            PRAGMA mmap_size = 268435456;
         ",
-        )
+        )?;
+
+        let terms_empty = conn
+            .query_row("SELECT 1 FROM terms LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_none();
+        if terms_empty {
+            conn.execute_batch(
+                "
+                DROP INDEX IF EXISTS idx_terms_expression;
+                DROP INDEX IF EXISTS idx_terms_reading;
+                DROP INDEX IF EXISTS idx_terms_expression_reverse;
+                DROP INDEX IF EXISTS idx_terms_reading_reverse;
+                DROP INDEX IF EXISTS idx_terms_dictionary;
+                DROP INDEX IF EXISTS idx_terms_sequence_dictionary;
+            ",
+            )?;
+        }
+
+        let term_meta_empty = conn
+            .query_row("SELECT 1 FROM term_meta LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_none();
+        if term_meta_empty {
+            conn.execute_batch(
+                "
+                DROP INDEX IF EXISTS idx_term_meta_term;
+                DROP INDEX IF EXISTS idx_term_meta_dictionary;
+            ",
+            )?;
+        }
+
+        Ok(())
     }
 
     pub fn end_import_session(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock();
         conn.execute_batch(
             "
+            CREATE INDEX IF NOT EXISTS idx_terms_expression ON terms(expression);
+            CREATE INDEX IF NOT EXISTS idx_terms_reading ON terms(reading);
+            CREATE INDEX IF NOT EXISTS idx_terms_expression_reverse ON terms(expression_reverse);
+            CREATE INDEX IF NOT EXISTS idx_terms_reading_reverse ON terms(reading_reverse);
+            CREATE INDEX IF NOT EXISTS idx_terms_dictionary ON terms(dictionary);
+            CREATE INDEX IF NOT EXISTS idx_terms_sequence_dictionary ON terms(sequence, dictionary);
+
+            CREATE INDEX IF NOT EXISTS idx_term_meta_term ON term_meta(term);
+            CREATE INDEX IF NOT EXISTS idx_term_meta_dictionary ON term_meta(dictionary);
+
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -32000;
+            PRAGMA wal_checkpoint(TRUNCATE);
         ",
         )
     }

@@ -144,6 +144,24 @@ dbg!(res);
 ]
 ```
 
+## Benchmarks
+
+Two self-contained benchmark harnesses are included:
+- **Criterion suite** ([`benches/translator_bench.rs`](benches/translator_bench.rs)): automatically builds a temporary 40,000-term synthetic `.ycd` database (no external dictionary files required) and measures `Merge`/`Group`/`Split`/`Simple` lookup modes, warm vs. cold `tag_cache`, hover vs. full-sentence structured segmentation, and 1-thread vs. 4-thread concurrency.
+- **Allocation & latency report** ([`examples/perf_report.rs`](examples/perf_report.rs)): prints `p50`/`p95`/`p99` latency, throughput (`ops/sec`), heap `allocs/op`, and `KB/op` on either the synthetic 40k-term DB or any real `.ycd` database.
+
+```sh
+# Criterion benchmark suite
+cargo bench --bench translator_bench
+
+# Latency percentiles + heap allocation profile on the synthetic 40k-term DB
+cargo run --release --example perf_report
+
+# Run perf_report against your own .ycd database
+YCD_BENCH_DB=/path/to/your.ycd YCD_BENCH_LANG=ja cargo run --release --example perf_report
+# Optional overrides: YCD_BENCH_QUERY="..." YCD_BENCH_SENTENCE="..."
+```
+
 ### Other Examples
 1. [yomichan_rs_gui](http://github.com/aramrw/yomichan_rs_gui) (wip):
 <img src="https://github.com/user-attachments/assets/b32cc484-8aa0-49e9-a68b-d2730ea173ea" width=350/>
