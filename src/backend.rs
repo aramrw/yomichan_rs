@@ -154,6 +154,14 @@ impl Yomichan {
         })
     }
 
+    /// Reorders the active profile's dictionaries in memory so lookup priority matches `ordered_names`.
+    /// Call [`Self::save_settings`] afterwards to persist the new order to the database.
+    pub fn reorder_dictionaries(&self, ordered_names: &[String]) -> ProfileResult<()> {
+        self.with_profile_mut(|profile| {
+            profile.reorder_dictionaries(ordered_names);
+        })
+    }
+
     /// Sets the text scanning search resolution (`Word` for spaced languages, `Letter` for CJK).
     pub fn set_search_resolution(
         &self,

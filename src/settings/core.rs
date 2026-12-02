@@ -406,6 +406,30 @@ impl ProfileOptions {
         let old = self.general.main_dictionary.as_mut_string();
         std::mem::replace(old, new)
     }
+    /// Reorders `self.dictionaries` so keys in `ordered_names` come first in the
+    /// given order (deduplicating duplicates; inserting a disabled default entry if
+    /// a listed name was not yet present in the profile), followed by any remaining
+    /// existing entries in their previous relative order.
+    pub fn reorder_dictionaries(&mut self, ordered_names: &[String]) {
+        let mut old = std::mem::take(&mut self.dictionaries);
+        let mut reordered = IndexMap::with_capacity(old.len().max(ordered_names.len()));
+        for name in ordered_names {
+            if reordered.contains_key(name) {
+                continue;
+            }
+            if let Some((k, v)) = old.shift_remove_entry(name) {
+                reordered.insert(k, v);
+            } else {
+                let mut opts = DictionaryOptions::new(name.clone());
+                opts.enabled = false;
+                reordered.insert(name.clone(), opts);
+            }
+        }
+        for (k, v) in old {
+            reordered.insert(k, v);
+        }
+        self.dictionaries = reordered;
+    }
 }
 impl YomichanProfile {
     /// Gets the main dictionary for this [YomichanProfile]
@@ -422,6 +446,10 @@ impl YomichanProfile {
     }
     pub fn dictionaries_mut(&mut self) -> &mut IndexMap<String, DictionaryOptions> {
         self.options.dictionaries_mut()
+    }
+    /// Reorders this profile's dictionaries to match `ordered_names`.
+    pub fn reorder_dictionaries(&mut self, ordered_names: &[String]) {
+        self.options.reorder_dictionaries(ordered_names);
     }
 }
 
@@ -1747,5 +1775,71 @@ mod settings_tests {
             result,
             Err(ProfileError::ProfileAlreadyExists { .. })
         ));
+    }
+
+    #[test]
+    fn reorder_dictionaries_preserves_options_and_order() {
+        let mut profile_opts = ProfileOptions::default();
+
+        let mut dict_a = DictionaryOptions::new("Dict A".to_string());
+        dict_a.enabled = true;
+        dict_a.alias = "Alias A".to_string();
+
+        let mut dict_b = DictionaryOptions::new("Dict B".to_string());
+        dict_b.enabled = false;
+        dict_b.alias = "Alias B".to_string();
+
+        let mut dict_c = DictionaryOptions::new("Dict C".to_string());
+        dict_c.enabled = true;
+        dict_c.alias = "Alias C".to_string();
+
+        profile_opts.dictionaries.insert("Dict A".to_string(), dict_a);
+        profile_opts.dictionaries.insert("Dict B".to_string(), dict_b);
+        profile_opts.dictionaries.insert("Dict C".to_string(), dict_c);
+
+        let order = vec![
+            "Dict C".to_string(),
+            "Dict A".to_string(),
+            "Dict C".to_string(),
+            "Unknown".to_string(),
+        ];
+        profile_opts.reorder_dictionaries(&order);
+
+        let keys: Vec<String> = profile_opts.dictionaries.keys().cloned().collect();
+        assert_eq!(keys, vec!["Dict C", "Dict A", "Unknown", "Dict B"]);
+
+        assert!(profile_opts.dictionaries["Dict C"].enabled);
+        assert_eq!(profile_opts.dictionaries["Dict C"].alias, "Alias C");
+        assert!(profile_opts.dictionaries["Dict A"].enabled);
+        assert_eq!(profile_opts.dictionaries["Dict A"].alias, "Alias A");
+        assert!(!profile_opts.dictionaries["Unknown"].enabled);
+        assert!(!profile_opts.dictionaries["Dict B"].enabled);
+        assert_eq!(profile_opts.dictionaries["Dict B"].alias, "Alias B");
+    }
+
+    #[test]
+    fn reorder_dictionaries_survives_native_model_roundtrip() {
+        let mut options = YomichanOptions::new();
+        {
+            let prof_ptr = options.get_current_profile().unwrap();
+            let mut prof = prof_ptr.write_arc();
+            for name in ["Alpha", "Beta", "Gamma"] {
+                prof.dictionaries_mut()
+                    .insert(name.to_string(), DictionaryOptions::new(name.to_string()));
+            }
+            prof.reorder_dictionaries(&[
+                "Gamma".to_string(),
+                "Alpha".to_string(),
+                "Beta".to_string(),
+            ]);
+        }
+
+        let encoded = native_model::encode(&options).expect("encode YomichanOptions");
+        let (decoded, _) =
+            native_model::decode::<YomichanOptions>(encoded).expect("decode YomichanOptions");
+        let prof_ptr = decoded.get_current_profile().unwrap();
+        let prof = prof_ptr.read_arc();
+        let keys: Vec<String> = prof.dictionaries().keys().cloned().collect();
+        assert_eq!(keys, vec!["Gamma", "Alpha", "Beta"]);
     }
 }
