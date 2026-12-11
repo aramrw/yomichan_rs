@@ -155,6 +155,13 @@ pub enum DefinitionFormat {
     PlainText,
 }
 
+/// Raw media bytes with a filename, attached directly without reading from disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InMemoryMedia {
+    pub filename: String,
+    pub data: Vec<u8>,
+}
+
 /// Options controlling how a [`TermDictionaryEntry`] is converted into an Anki [`Note`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteBuildOptions {
@@ -164,6 +171,8 @@ pub struct NoteBuildOptions {
     pub term_audio: Option<PathBuf>,
     pub sentence_audio: Option<PathBuf>,
     pub image: Option<PathBuf>,
+    pub sentence_audio_data: Option<InMemoryMedia>,
+    pub image_data: Option<InMemoryMedia>,
     pub extra_tags: Vec<String>,
     pub deck_override: Option<String>,
     pub model_override: Option<String>,
@@ -818,12 +827,16 @@ impl DisplayAnki {
                     }
                 }
                 AnkiTermFieldType::SentenceAudio(field_name) => {
-                    if let Some(path) = &opts.sentence_audio {
+                    if let Some(media) = &opts.sentence_audio_data {
+                        audios.push(attach_media_bytes(media, field_name)?);
+                    } else if let Some(path) = &opts.sentence_audio {
                         audios.push(attach_media_file(path, field_name)?);
                     }
                 }
                 AnkiTermFieldType::Image(field_name) => {
-                    if let Some(path) = &opts.image {
+                    if let Some(media) = &opts.image_data {
+                        pictures.push(attach_media_bytes(media, field_name)?);
+                    } else if let Some(path) = &opts.image {
                         pictures.push(attach_media_file(path, field_name)?);
                     }
                 }
@@ -1275,6 +1288,26 @@ fn attach_media_file(path: &Path, field_name: &str) -> Result<Media, DisplayAnki
     Ok(media)
 }
 
+fn attach_media_bytes(media: &InMemoryMedia, field_name: &str) -> Result<Media, DisplayAnkiError> {
+    if media.filename.trim().is_empty() {
+        return Err(DisplayAnkiError::Custom(
+            "Invalid in-memory media filename: filename is empty".to_string(),
+        ));
+    }
+    if media.data.is_empty() {
+        return Err(DisplayAnkiError::Custom(format!(
+            "Invalid in-memory media '{}': data is empty",
+            media.filename
+        )));
+    }
+    MediaBuilder::default()
+        .filename(media.filename.clone())
+        .path(MediaSource::Data(media.data.clone()))
+        .fields(vec![field_name.to_string()])
+        .build()
+        .map_err(|e| DisplayAnkiError::Custom(format!("Failed to build media: {e}")))
+}
+
 #[cfg(test)]
 #[cfg(feature = "anki")]
 mod displayanki {
@@ -1608,6 +1641,128 @@ mod displayanki {
         let es_fields = es_guard.anki_options().anki_fields().as_ref().unwrap();
         assert_eq!(*es_fields.selected_deck(), 1); // SpanishDeck stayed at 1
         assert_eq!(*es_fields.selected_model(), 0); // SpanishNote moved 1 -> 0
+    }
+
+    #[test]
+    fn build_note_attaches_in_memory_media_without_disk_reads() {
+        use super::*;
+        use crate::models::dictionary::{TermDictionaryEntry, TermHeadword};
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use indexmap::IndexMap;
+        use yomichan_importer::dictionary_database::TermSourceMatchSource;
+
+        let base = std::env::temp_dir().join(format!("yomichan_anki_mem_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("anki_mem_test.ycd");
+        let ycd = Yomichan::new(&db_path).unwrap();
+
+        {
+            let opts_ptr = ycd.options();
+            let opts = opts_ptr.read();
+            let mut global_anki = opts.anki().write();
+            let mut models = IndexMap::new();
+            models.insert(
+                "mem_model".to_string(),
+                FullModelDetails {
+                    name: "mem_model".to_string(),
+                    fields: vec![
+                        "Word".to_string(),
+                        "SentenceAudio".to_string(),
+                        "Picture".to_string(),
+                    ],
+                    templates: ModelTemplates {
+                        inner: IndexMap::new(),
+                    },
+                    styling: ModelStyling {
+                        css: String::new(),
+                        is_cloze: false,
+                    },
+                },
+            );
+            *global_anki.note_models_map_mut() = models.into();
+            let mut decks = IndexMap::new();
+            decks.insert("Default".to_string(), None);
+            *global_anki.decks_map_mut() = decks.into();
+        }
+
+        ycd.anki()
+            .configure_note_creation_by_names(
+                "mem_model",
+                "Default",
+                &[
+                    AnkiTermFieldType::Term("Word".to_string()),
+                    AnkiTermFieldType::SentenceAudio("SentenceAudio".to_string()),
+                    AnkiTermFieldType::Image("Picture".to_string()),
+                ],
+                false,
+            )
+            .unwrap();
+
+        let entry = TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: vec![],
+            inflection_rule_chain_candidates: vec![],
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: String::new(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: false,
+            max_original_text_length: 8,
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: "paradero".to_string(),
+                reading: String::new(),
+                sources: vec![],
+                tags: vec![],
+                word_classes: vec![],
+            }],
+            definitions: vec![],
+            pronunciations: vec![],
+            frequencies: vec![],
+        };
+
+        let audio_bytes = b"INMEM_MP3_DATA".to_vec();
+        let image_bytes = b"INMEM_WEBP_DATA".to_vec();
+
+        let note = ycd
+            .anki()
+            .build_note(
+                &entry,
+                &NoteBuildOptions {
+                    sentence_audio: Some(base.join("missing.mp3")),
+                    image: Some(base.join("missing.webp")),
+                    sentence_audio_data: Some(InMemoryMedia {
+                        filename: "clip_123.mp3".to_string(),
+                        data: audio_bytes.clone(),
+                    }),
+                    image_data: Some(InMemoryMedia {
+                        filename: "clip_123.webp".to_string(),
+                        data: image_bytes.clone(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let note_json = serde_json::to_value(&note).unwrap();
+        assert_eq!(note_json["audio"][0]["filename"], "clip_123.mp3");
+        assert!(note_json["audio"][0].get("path").is_none());
+        assert!(note_json["audio"][0].get("url").is_none());
+        assert_eq!(
+            note_json["audio"][0]["data"].as_str(),
+            Some("SU5NRU1fTVAzX0RBVEE=")
+        );
+        assert_eq!(note_json["picture"][0]["filename"], "clip_123.webp");
+        assert!(note_json["picture"][0].get("path").is_none());
+        assert!(note_json["picture"][0].get("url").is_none());
+        assert_eq!(
+            note_json["picture"][0]["data"].as_str(),
+            Some("SU5NRU1fV0VCUF9EQVRB")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // #[ignore]

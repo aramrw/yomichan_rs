@@ -149,6 +149,6 @@ pub mod glossary_html;
 pub use anki_direct::notes::Note;
 pub use core::{
     format_definitions, format_definitions_with_styles, format_frequencies, DefinitionFormat,
-    DisplayAnki, DisplayAnkiError, KnowledgeState, LemmaKnowledge, NoteBuildOptions,
+    DisplayAnki, DisplayAnkiError, InMemoryMedia, KnowledgeState, LemmaKnowledge, NoteBuildOptions,
 };
 pub use glossary_html::scope_dictionary_css;
