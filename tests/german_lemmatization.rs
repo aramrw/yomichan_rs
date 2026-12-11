@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use yomichan_rs::settings::core::SearchResolution;
+use yomichan_rs::translator::types::FindTermsSortOrder;
 use yomichan_rs::Yomichan;
 
 fn open_german_db() -> Option<Yomichan> {
@@ -22,6 +23,19 @@ fn top_lemma(ycd: &Yomichan, surface: &str) -> Option<String> {
     entry.headwords.first().map(|hw| hw.term.clone())
 }
 
+fn all_lemmas(ycd: &Yomichan, surface: &str) -> Vec<String> {
+    let Ok(res) = ycd.search(surface) else {
+        return vec![];
+    };
+    let Some(seg) = res.segments.iter().find(|s| !s.entries.is_empty()) else {
+        return vec![];
+    };
+    seg.entries
+        .iter()
+        .filter_map(|e| e.headwords.first().map(|hw| hw.term.clone()))
+        .collect()
+}
+
 #[test]
 fn test_german_lemmatization_regressions_from_sao_ep2() {
     let Some(ycd) = open_german_db() else {
@@ -29,12 +43,20 @@ fn test_german_lemmatization_regressions_from_sao_ep2() {
         return;
     };
 
+    // Default Yomitan behavior (no sort_frequency_dictionary set):
+    // gehört -> gehören (7 chars), hören (5 chars), hörnen (chain len 2).
+    ycd.set_sort_frequency_dictionary(None).unwrap();
+    assert_eq!(
+        all_lemmas(&ycd, "gehört"),
+        vec!["gehören", "hören", "hörnen"],
+        "Expected Yomitan default order for 'gehört'"
+    );
+
     let cases = [
         ("ist", "sein"),
         ("bin", "sein"),
         ("bist", "sein"),
         ("sind", "sein"),
-        ("weißt", "wissen"),
         ("klingt", "klingen"),
         ("anzugreifen", "angreifen"),
         ("machen", "machen"),
@@ -49,6 +71,29 @@ fn test_german_lemmatization_regressions_from_sao_ep2() {
             "Expected '{surface}' -> '{expected}', got '{got}'"
         );
     }
+
+    // Explicit rank-based frequency sorting with Leipzig German (Germany) Web:
+    // both gehört -> gehören and weißt -> wissen rank first.
+    ycd.set_sort_frequency_dictionary(Some("Leipzig German (Germany) Web".to_string()))
+        .unwrap();
+    ycd.set_sort_frequency_dictionary_order(FindTermsSortOrder::Ascending)
+        .unwrap();
+    assert_eq!(all_lemmas(&ycd, "gehört"), vec!["gehören", "hören", "hörnen"]);
+    assert_eq!(top_lemma(&ycd, "weißt").as_deref(), Some("wissen"));
+
+    // Explicit frequency sorting with yzk-freq-de-v3 flips between rank-based and occurrence-based:
+    // yzk-freq-de-v3 values are hören=100, gehören=686.
+    ycd.set_sort_frequency_dictionary(Some("yzk-freq-de-v3".to_string()))
+        .unwrap();
+    ycd.set_sort_frequency_dictionary_order(FindTermsSortOrder::Ascending)
+        .unwrap();
+    assert_eq!(all_lemmas(&ycd, "gehört"), vec!["hören", "gehören", "hörnen"]);
+    ycd.set_sort_frequency_dictionary_order(FindTermsSortOrder::Descending)
+        .unwrap();
+    assert_eq!(all_lemmas(&ycd, "gehört"), vec!["gehören", "hören", "hörnen"]);
+
+    // Restore default before remaining checks
+    ycd.set_sort_frequency_dictionary(None).unwrap();
 
     // Multi-word sentence must not slice mid-word into separable verb "zumachen"
     let res = ycd.search("Machen wir zusammen!").unwrap();

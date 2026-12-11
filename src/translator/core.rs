@@ -84,7 +84,6 @@ use std::{
     cmp::Ordering,
     collections::VecDeque,
     hash::Hash,
-    iter,
     sync::{Arc, LazyLock},
 };
 
@@ -674,15 +673,6 @@ impl Translator {
                 return cmp;
             }
 
-            // 6b. If frequency_order is tied (e.g. no single sort_frequency_dictionary set),
-            // prefer the more common entry using its best (minimum positive) frequency rank.
-            let min_freq1 = Self::_min_positive_frequency(&v1.frequencies);
-            let min_freq2 = Self::_min_positive_frequency(&v2.frequencies);
-            let cmp = min_freq1.cmp(&min_freq2);
-            if cmp != Ordering::Equal {
-                return cmp;
-            }
-
             // 7. Sort by dictionary order (ascending)
             // i = v1.dictionary_index - v2.dictionary_index;
             let cmp = v1.dictionary_index.cmp(&v2.dictionary_index);
@@ -706,7 +696,7 @@ impl Translator {
 
                 // Sort by term length (descending)
                 // i = term2.length - term1.length;
-                let cmp_len = term2.len().cmp(&term1.len());
+                let cmp_len = term2.chars().count().cmp(&term1.chars().count());
                 if cmp_len != Ordering::Equal {
                     return cmp_len;
                 }
@@ -756,15 +746,6 @@ impl Translator {
                         | deinflector::transformer::InflectionSource::Both
                 )
         })
-    }
-
-    fn _min_positive_frequency(frequencies: &[TermFrequency]) -> i128 {
-        frequencies
-            .iter()
-            .map(|f| f.frequency)
-            .filter(|&r| r > 0)
-            .min()
-            .unwrap_or(i128::MAX)
     }
 
     // Corrected _update_sort_frequencies
@@ -2432,16 +2413,13 @@ impl Translator {
                     ids.insert(id);
                     continue;
                 }
-                let existing_entry_info =
-                    Translator::_find_existing_entry(&dictionary_entries, &id);
-                let Some(existing_entry_info) = existing_entry_info else {
+                let Some(existing_index) = dictionary_entries
+                    .iter()
+                    .position(|entry| entry.definitions.iter().any(|def| def.id == id))
+                else {
                     continue;
                 };
-                let ExistingEntry {
-                    entry: mut existing_entry,
-                    index: existing_index,
-                } = existing_entry_info;
-                let existing_transformed_len = existing_entry
+                let existing_transformed_len = dictionary_entries[existing_index]
                     .headwords
                     .first()
                     .expect("existing entries first headword is None (this is infallible in JS)")
@@ -2453,28 +2431,29 @@ impl Translator {
                 if transformed_text.len() < existing_transformed_len {
                     continue;
                 }
-                let term_dictionary_entry =
-                    Translator::_create_internal_term_dictionary_entry_from_database_entry(
-                        database_entry.clone(),
-                        original_text,
-                        transformed_text,
-                        deinflected_text,
-                        text_processor_rule_chain_candidates.clone(),
-                        inflection_rule_chain_candidates.clone(),
-                        true,
-                        enabled_dictionary_map,
-                        tag_aggregator,
-                        primary_reading,
-                    );
                 if transformed_text.len() > existing_transformed_len {
-                    dictionary_entries.splice(existing_index..=existing_index, iter::once(term_dictionary_entry));
+                    let term_dictionary_entry =
+                        Translator::_create_internal_term_dictionary_entry_from_database_entry(
+                            database_entry.clone(),
+                            original_text,
+                            transformed_text,
+                            deinflected_text,
+                            text_processor_rule_chain_candidates.clone(),
+                            inflection_rule_chain_candidates.clone(),
+                            true,
+                            enabled_dictionary_map,
+                            tag_aggregator,
+                            primary_reading,
+                        );
+                    dictionary_entries[existing_index] = term_dictionary_entry;
                 } else {
+                    let existing_entry = &mut dictionary_entries[existing_index];
                     Translator::_merge_inflection_rule_chains(
-                        &mut existing_entry,
+                        existing_entry,
                         inflection_rule_chain_candidates,
                     );
                     Translator::_merge_text_processor_rule_chains(
-                        &mut existing_entry,
+                        existing_entry,
                         text_processor_rule_chain_candidates,
                     );
                 }
@@ -2564,24 +2543,6 @@ impl Translator {
         true
     }
 
-    fn _find_existing_entry(
-        dictionary_entries: &[InternalTermDictionaryEntry],
-        id: &str,
-    ) -> Option<ExistingEntry> {
-        dictionary_entries
-            .iter()
-            .enumerate()
-            .find_map(|(index, entry)| {
-                entry
-                    .definitions
-                    .iter()
-                    .find(|def| def.id == id)
-                    .map(|_| ExistingEntry {
-                        index,
-                        entry: entry.clone(),
-                    })
-            })
-    }
     /// [TermGlossary]
     fn _create_internal_term_dictionary_entry_from_database_entry(
         database_entry: yomichan_importer::dictionary_database::TermEntry,
@@ -2597,7 +2558,7 @@ impl Translator {
     ) -> InternalTermDictionaryEntry {
         let TermEntry {
             id,
-            index: dictionary_index,
+            index: _,
             term,
             reading: raw_reading,
             sequence: raw_sequence,
@@ -2623,7 +2584,7 @@ impl Translator {
             false => raw_reading,
         };
         let match_primary_reading = !primary_reading.is_empty() && reading == primary_reading;
-        let _dictionary_order = Translator::_get_dictionary_order(
+        let dictionary_index = Translator::_get_dictionary_order(
             &dictionary,
             &EnabledDictionaryMapType::Term(enabled_dictionary_map),
         );
@@ -4027,5 +3988,377 @@ mod tests {
             CompactString::from("stripBang")
         ]];
         assert_eq!(variants.get("test").unwrap(), &both);
+    }
+
+    struct DummyDb;
+
+    impl DictionaryService for DummyDb {
+        fn get_settings(&self) -> Result<Option<Vec<u8>>, Box<crate::database::DictionaryDatabaseError>> {
+            Ok(None)
+        }
+        fn set_settings(&self, _blob: &[u8]) -> Result<(), Box<crate::database::DictionaryDatabaseError>> {
+            Ok(())
+        }
+        fn get_dictionary_summaries(
+            &self,
+        ) -> Result<Vec<crate::database::DictionarySummary>, Box<crate::database::DictionaryDatabaseError>>
+        {
+            Ok(vec![])
+        }
+        fn remove_dictionary_by_name(
+            &self,
+            _name: &str,
+        ) -> Result<(), Box<crate::database::DictionaryDatabaseError>> {
+            Ok(())
+        }
+        fn frequency_dictionary_stats(
+            &self,
+        ) -> Result<indexmap::IndexMap<String, u32>, Box<crate::database::DictionaryDatabaseError>>
+        {
+            Ok(indexmap::IndexMap::new())
+        }
+        fn find_tag_meta_bulk(
+            &self,
+            queries: &[GenericQueryRequest],
+        ) -> Result<Vec<Option<DatabaseTag>>, Box<crate::database::DictionaryDatabaseError>> {
+            Ok(vec![None; queries.len()])
+        }
+        fn find_term_meta_bulk(
+            &self,
+            _keys: &indexmap::IndexSet<String>,
+            _enabled_dictionaries: &dyn DictionarySet,
+        ) -> Result<Vec<DatabaseTermMeta>, Box<crate::database::DictionaryDatabaseError>> {
+            Ok(vec![])
+        }
+        fn find_terms_exact_bulk(
+            &self,
+            _terms: &[TermExactQueryRequest],
+            _enabled_dictionaries: &dyn DictionarySet,
+        ) -> Result<Vec<TermEntry>, Box<crate::database::DictionaryDatabaseError>> {
+            Ok(vec![])
+        }
+        fn find_terms_by_sequence_bulk(
+            &self,
+            _queries: Vec<GenericQueryRequest>,
+        ) -> Result<Vec<TermEntry>, Box<crate::database::DictionaryDatabaseError>> {
+            Ok(vec![])
+        }
+        fn find_terms_bulk(
+            &self,
+            _term_list: &[String],
+            _dictionaries: &dyn DictionarySet,
+            _match_type: TermSourceMatchType,
+        ) -> Result<Vec<TermEntry>, Box<crate::database::DictionaryDatabaseError>> {
+            Ok(vec![])
+        }
+    }
+
+    fn make_sort_entry(
+        term: &str,
+        inflection_len: usize,
+        frequencies: Vec<TermFrequency>,
+    ) -> InternalTermDictionaryEntry {
+        let rules: SmallVec<[CompactString; 4]> = (0..inflection_len)
+            .map(|i| CompactString::from(format!("r{i}")))
+            .collect();
+        let inflection_rule_chain_candidates = if rules.is_empty() {
+            vec![]
+        } else {
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: rules,
+            }]
+        };
+        InternalTermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: vec![],
+            inflection_rule_chain_candidates,
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: "wty-de-en".into(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 0,
+            match_primary_reading: false,
+            max_original_text_length: "gehört".len(),
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: term.to_string(),
+                reading: term.to_string(),
+                sources: vec![],
+                tags: vec![],
+                word_classes: vec![],
+            }],
+            definitions: vec![],
+            pronunciations: vec![],
+            frequencies,
+        }
+    }
+
+    fn make_freq(dict: &str, freq: i128) -> TermFrequency {
+        TermFrequency {
+            index: 0,
+            headword_index: 0,
+            dictionary: dict.to_string(),
+            dictionary_index: 0,
+            dictionary_alias: dict.to_string(),
+            has_reading: false,
+            frequency: freq,
+            display_value: None,
+            display_value_parsed: false,
+        }
+    }
+
+    #[test]
+    fn sort_ignores_raw_frequencies_when_no_sort_frequency_dictionary_is_selected() {
+        let translator = Translator::new(Arc::new(DummyDb));
+        let mut entries = vec![
+            make_sort_entry(
+                "hören",
+                1,
+                vec![
+                    make_freq("yzk-freq-de-v3", 100),
+                    make_freq("Leipzig German (Germany) Web", 1741),
+                ],
+            ),
+            make_sort_entry(
+                "hörnen",
+                2,
+                vec![make_freq("yzk-freq-de-v3", 32951)],
+            ),
+            make_sort_entry(
+                "gehören",
+                1,
+                vec![
+                    make_freq("Leipzig German (Germany) Web", 479),
+                    make_freq("yzk-freq-de-v3", 686),
+                ],
+            ),
+        ];
+
+        translator._sort_term_dictionary_entries(&mut entries);
+
+        let ordered: Vec<&str> = entries
+            .iter()
+            .map(|e| e.headwords[0].term.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["gehören", "hören", "hörnen"]);
+    }
+
+    #[test]
+    fn update_sort_frequencies_supports_rank_and_occurrence_orders() {
+        let translator = Translator::new(Arc::new(DummyDb));
+        let base = vec![
+            make_sort_entry(
+                "gehören",
+                1,
+                vec![make_freq("yzk-freq-de-v3", 686)],
+            ),
+            make_sort_entry(
+                "unranked",
+                1,
+                vec![make_freq("OtherFreqDict", 1)],
+            ),
+            make_sort_entry(
+                "hören",
+                1,
+                vec![make_freq("yzk-freq-de-v3", 100)],
+            ),
+        ];
+
+        // Ascending (Rank-based): smaller value first, missing last
+        let mut asc = base.clone();
+        Translator::_update_sort_frequencies(&mut asc, "yzk-freq-de-v3", true);
+        translator._sort_term_dictionary_entries(&mut asc);
+        let asc_terms: Vec<&str> = asc.iter().map(|e| e.headwords[0].term.as_str()).collect();
+        assert_eq!(asc_terms, vec!["hören", "gehören", "unranked"]);
+
+        // Descending (Occurrence-based): larger value first, missing last
+        let mut desc = base;
+        Translator::_update_sort_frequencies(&mut desc, "yzk-freq-de-v3", false);
+        translator._sort_term_dictionary_entries(&mut desc);
+        let desc_terms: Vec<&str> = desc.iter().map(|e| e.headwords[0].term.as_str()).collect();
+        assert_eq!(desc_terms, vec!["gehören", "hören", "unranked"]);
+    }
+
+    #[test]
+    fn sort_compares_headword_char_count_not_utf8_byte_length() {
+        let translator = Translator::new(Arc::new(DummyDb));
+
+        // "groß" is 5 UTF-8 bytes / 4 chars; "klein" is 5 UTF-8 bytes / 5 chars.
+        let mut a = vec![
+            make_sort_entry("groß", 0, vec![]),
+            make_sort_entry("klein", 0, vec![]),
+        ];
+        translator._sort_term_dictionary_entries(&mut a);
+        assert_eq!(a[0].headwords[0].term, "klein");
+        assert_eq!(a[1].headwords[0].term, "groß");
+
+        // "weißen" is 7 UTF-8 bytes / 6 chars; "wissen" is 6 UTF-8 bytes / 6 chars.
+        // Same char length -> lexicographical ascending ("weißen" < "wissen").
+        let mut b = vec![
+            make_sort_entry("wissen", 0, vec![]),
+            make_sort_entry("weißen", 0, vec![]),
+        ];
+        translator._sort_term_dictionary_entries(&mut b);
+        assert_eq!(b[0].headwords[0].term, "weißen");
+        assert_eq!(b[1].headwords[0].term, "wissen");
+    }
+
+    #[test]
+    fn create_entry_uses_dictionary_priority_index_not_query_index() {
+        let mut enabled = FastIndexMap::default();
+        enabled.insert(
+            "DictFirst".to_string(),
+            FindTermDictionary {
+                index: 0,
+                alias: "DictFirst".to_string(),
+                allow_secondary_searches: false,
+                parts_of_speech_filter: true,
+                use_deinflections: true,
+            },
+        );
+        enabled.insert(
+            "DictSecond".to_string(),
+            FindTermDictionary {
+                index: 1,
+                alias: "DictSecond".to_string(),
+                allow_secondary_searches: false,
+                parts_of_speech_filter: true,
+                use_deinflections: true,
+            },
+        );
+
+        let make_db_entry = |dict: &str, query_idx: usize| TermEntry {
+            id: format!("id-{dict}"),
+            index: query_idx,
+            match_type: TermSourceMatchType::Exact,
+            match_source: TermSourceMatchSource::Term,
+            term: "test".to_string(),
+            reading: "".to_string(),
+            definition_tags: vec![],
+            term_tags: vec![],
+            rules: vec![],
+            definitions: vec![TermGlossaryGroupType::Content(TermGlossaryContentGroup {
+                html: CompactString::from("def"),
+            })],
+            score: 0,
+            dictionary: dict.to_string(),
+            sequence: 0,
+        };
+
+        let mut agg = TranslatorTagAggregator::default();
+        let entry_first = Translator::_create_internal_term_dictionary_entry_from_database_entry(
+            make_db_entry("DictFirst", 99),
+            "test",
+            "test",
+            "test",
+            vec![],
+            vec![],
+            true,
+            &enabled,
+            &mut agg,
+            "",
+        );
+        let entry_second = Translator::_create_internal_term_dictionary_entry_from_database_entry(
+            make_db_entry("DictSecond", 0),
+            "test",
+            "test",
+            "test",
+            vec![],
+            vec![],
+            true,
+            &enabled,
+            &mut agg,
+            "",
+        );
+
+        assert_eq!(entry_first.dictionary_index, 0);
+        assert_eq!(entry_first.definitions[0].dictionary_index, 0);
+        assert_eq!(entry_second.dictionary_index, 1);
+        assert_eq!(entry_second.definitions[0].dictionary_index, 1);
+    }
+
+    #[test]
+    fn get_dictionary_entries_persists_merged_inflection_rule_chains() {
+        let mut enabled = FastIndexMap::default();
+        enabled.insert(
+            "wty-de-en".to_string(),
+            FindTermDictionary {
+                index: 0,
+                alias: "wty-de-en".to_string(),
+                allow_secondary_searches: false,
+                parts_of_speech_filter: true,
+                use_deinflections: true,
+            },
+        );
+
+        let db_entry = TermEntry {
+            id: "entry-gehoeren".to_string(),
+            index: 0,
+            match_type: TermSourceMatchType::Exact,
+            match_source: TermSourceMatchSource::Term,
+            term: "gehören".to_string(),
+            reading: "".to_string(),
+            definition_tags: vec![],
+            term_tags: vec![],
+            rules: vec!["v".to_string()],
+            definitions: vec![TermGlossaryGroupType::Content(TermGlossaryContentGroup {
+                html: CompactString::from("to belong"),
+            })],
+            score: 0,
+            dictionary: "wty-de-en".to_string(),
+            sequence: 0,
+        };
+
+        let mut d1 = Translator::_create_deinflection(
+            "gehört",
+            "gehört",
+            "gehören",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: smallvec![CompactString::from("past participle")],
+            }],
+        );
+        d1.database_entries.push(db_entry.clone());
+
+        let mut d2 = Translator::_create_deinflection(
+            "gehört",
+            "gehört",
+            "gehören",
+            0,
+            vec![],
+            vec![
+                InternalInflectionRuleChainCandidate {
+                    source: InflectionSource::Dictionary,
+                    inflection_rules: smallvec![CompactString::from("past participle")],
+                },
+                InternalInflectionRuleChainCandidate {
+                    source: InflectionSource::Dictionary,
+                    inflection_rules: smallvec![CompactString::from("third-person singular")],
+                },
+            ],
+        );
+        d2.database_entries.push(db_entry);
+
+        let mut agg = TranslatorTagAggregator::default();
+        let result =
+            Translator::_get_dictionary_entries(&[d1, d2], &enabled, &mut agg, "");
+
+        assert_eq!(result.dictionary_entries.len(), 1);
+        let chains = &result.dictionary_entries[0].inflection_rule_chain_candidates;
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].source, InflectionSource::Both);
+        assert_eq!(
+            chains[0].inflection_rules.as_slice(),
+            &[CompactString::from("past participle")]
+        );
+        assert_eq!(chains[1].source, InflectionSource::Dictionary);
+        assert_eq!(
+            chains[1].inflection_rules.as_slice(),
+            &[CompactString::from("third-person singular")]
+        );
     }
 }

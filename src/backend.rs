@@ -179,6 +179,17 @@ impl Yomichan {
         })
     }
 
+    /// Sets the sort order (`Ascending` = rank-based, `Descending` = occurrence-based)
+    /// used when sorting term search results by a frequency dictionary.
+    pub fn set_sort_frequency_dictionary_order(
+        &self,
+        order: crate::translator::types::FindTermsSortOrder,
+    ) -> ProfileResult<()> {
+        self.with_profile_mut(|profile| {
+            profile.options_mut().general.sort_frequency_dictionary_order = order;
+        })
+    }
+
     /// Deletes dictionaries from the database and options by name, in memory only.
     pub fn delete_dictionaries_by_names_in_memory(
         &self,
@@ -275,6 +286,9 @@ impl Yomichan {
                             .or_else(|| p.dictionaries().keys().next().cloned())
                             .unwrap_or_default();
                         p.set_main_dictionary(fallback);
+                    }
+                    if p.options().general.sort_frequency_dictionary.as_deref() == Some(name) {
+                        p.options_mut().general.sort_frequency_dictionary = None;
                     }
                 });
             }

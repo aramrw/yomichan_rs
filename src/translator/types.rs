@@ -82,8 +82,8 @@ pub type FindTermsMatchType = TermSourceMatchType;
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub enum FindTermsSortOrder {
-    Ascending,
     #[default]
+    Ascending,
     Descending,
 }
 
