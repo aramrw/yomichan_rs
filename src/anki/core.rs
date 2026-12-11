@@ -179,6 +179,17 @@ pub struct NoteBuildOptions {
     pub allow_duplicates: bool,
 }
 
+/// Options controlling in-place updates to an existing Anki note's sentence, media, and tags.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteUpdateOptions {
+    pub sentence: Option<String>,
+    pub sentence_audio: Option<PathBuf>,
+    pub image: Option<PathBuf>,
+    pub sentence_audio_data: Option<InMemoryMedia>,
+    pub image_data: Option<InMemoryMedia>,
+    pub extra_tags: Vec<String>,
+}
+
 /// Replaces global Anki maps while remapping every profile's selected deck/model indices
 /// to keep pointing at the same deck/model names when AnkiConnect returns a different ordering.
 pub(crate) fn apply_updated_anki_maps(
@@ -506,6 +517,151 @@ impl DisplayAnki {
             note.set_allow_duplicate(true);
         }
         self.add_notes(&adjusted)
+    }
+
+    /// Returns the newest Anki note ID created in the last day (`added:1`), if any.
+    pub fn find_latest_note_id(&self) -> Result<Option<isize>, DisplayAnkiError> {
+        let ids = self
+            .client
+            .read()
+            .notes()
+            .find_notes(AnkiQuery::from("added:1"))?;
+        Ok(ids.into_iter().max())
+    }
+
+    /// Builds the `updateNoteFields` JSON payload and normalized tag list for `note_id`.
+    fn build_update_note_payload(
+        &self,
+        note_id: isize,
+        opts: &NoteUpdateOptions,
+    ) -> Result<(Option<serde_json::Value>, Vec<String>), DisplayAnkiError> {
+        let field_mappings = {
+            let profile = self.options.read().get_current_profile()?;
+            let profile_guard = profile.read();
+            let anki_opts = profile_guard.anki_options();
+            let anki_fields = anki_opts
+                .anki_fields()
+                .as_ref()
+                .ok_or(DisplayAnkiError::AnkiFieldsUninitialized)?;
+            anki_fields.fields().clone()
+        };
+
+        let mut fields = serde_json::Map::new();
+        let mut audios: Vec<Media> = Vec::new();
+        let mut pictures: Vec<Media> = Vec::new();
+
+        for mapping in &field_mappings {
+            match mapping {
+                AnkiTermFieldType::Sentence(field_name) => {
+                    if let Some(s) = opts
+                        .sentence
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        fields.insert(field_name.clone(), serde_json::Value::String(s.to_string()));
+                    }
+                }
+                AnkiTermFieldType::SentenceAudio(field_name) => {
+                    let media_opt = if let Some(media) = &opts.sentence_audio_data {
+                        Some(attach_media_bytes(media, field_name)?)
+                    } else if let Some(path) = &opts.sentence_audio {
+                        Some(attach_media_file(path, field_name)?)
+                    } else {
+                        None
+                    };
+                    if let Some(mut media) = media_opt {
+                        media.data(None)?;
+                        audios.push(media);
+                        fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    }
+                }
+                AnkiTermFieldType::Image(field_name) => {
+                    let media_opt = if let Some(media) = &opts.image_data {
+                        Some(attach_media_bytes(media, field_name)?)
+                    } else if let Some(path) = &opts.image {
+                        Some(attach_media_file(path, field_name)?)
+                    } else {
+                        None
+                    };
+                    if let Some(mut media) = media_opt {
+                        media.data(None)?;
+                        pictures.push(media);
+                        fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut seen_tags = HashSet::new();
+        let clean_tags: Vec<String> = opts
+            .extra_tags
+            .iter()
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join("_"))
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.clone()))
+            .collect();
+
+        if fields.is_empty() && audios.is_empty() && pictures.is_empty() && clean_tags.is_empty() {
+            return Err(DisplayAnkiError::Custom(
+                "No matching sentence, audio, image fields, or tags to update.".to_string(),
+            ));
+        }
+
+        let note_payload = if !fields.is_empty() || !audios.is_empty() || !pictures.is_empty() {
+            let mut note_obj = serde_json::Map::new();
+            note_obj.insert("id".to_string(), serde_json::json!(note_id));
+            note_obj.insert("fields".to_string(), serde_json::Value::Object(fields));
+            if !audios.is_empty() {
+                note_obj.insert("audio".to_string(), serde_json::to_value(&audios).unwrap());
+            }
+            if !pictures.is_empty() {
+                note_obj.insert("picture".to_string(), serde_json::to_value(&pictures).unwrap());
+            }
+            Some(serde_json::json!({ "note": note_obj }))
+        } else {
+            None
+        };
+
+        Ok((note_payload, clean_tags))
+    }
+
+    /// Updates an existing Anki note's mapped sentence, sentence audio, image, and tags via
+    /// AnkiConnect (`updateNoteFields` and `addTags`).
+    pub fn update_note_media_and_sentence(
+        &self,
+        note_id: isize,
+        opts: &NoteUpdateOptions,
+    ) -> Result<(), DisplayAnkiError> {
+        let (note_payload, clean_tags) = self.build_update_note_payload(note_id, opts)?;
+        let client = self.client.read();
+        let notes = client.notes();
+
+        if let Some(params) = note_payload {
+            let payload = anki_direct::generic::GenericRequestBuilder::default()
+                .action("updateNoteFields".into())
+                .version(notes.version)
+                .params(Some(params))
+                .build()
+                .unwrap();
+            notes.post_generic_request::<serde_json::Value>(payload)?;
+        }
+
+        if !clean_tags.is_empty() {
+            let params = serde_json::json!({
+                "notes": [note_id],
+                "tags": clean_tags.join(" "),
+            });
+            let payload = anki_direct::generic::GenericRequestBuilder::default()
+                .action("addTags".into())
+                .version(notes.version)
+                .params(Some(params))
+                .build()
+                .unwrap();
+            notes.post_generic_request::<serde_json::Value>(payload)?;
+        }
+
+        Ok(())
     }
 
     /// Checks AnkiConnect in a single batched `findNotes` + `notesInfo` pass to determine
@@ -1761,6 +1917,107 @@ mod displayanki {
             note_json["picture"][0]["data"].as_str(),
             Some("SU5NRU1fV0VCUF9EQVRB")
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_update_note_payload_serializes_fields_base64_media_and_tags() {
+        use super::*;
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use indexmap::IndexMap;
+
+        let base = std::env::temp_dir().join(format!("yomichan_anki_upd_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("anki_upd_test.ycd");
+        let ycd = Yomichan::new(&db_path).unwrap();
+
+        {
+            let opts_ptr = ycd.options();
+            let opts = opts_ptr.read();
+            let mut global_anki = opts.anki().write();
+            let mut models = IndexMap::new();
+            models.insert(
+                "upd_model".to_string(),
+                FullModelDetails {
+                    name: "upd_model".to_string(),
+                    fields: vec![
+                        "Word".to_string(),
+                        "Sentence".to_string(),
+                        "SentenceAudio".to_string(),
+                        "Picture".to_string(),
+                    ],
+                    templates: ModelTemplates {
+                        inner: IndexMap::new(),
+                    },
+                    styling: ModelStyling {
+                        css: String::new(),
+                        is_cloze: false,
+                    },
+                },
+            );
+            *global_anki.note_models_map_mut() = models.into();
+            let mut decks = IndexMap::new();
+            decks.insert("Default".to_string(), None);
+            *global_anki.decks_map_mut() = decks.into();
+        }
+
+        ycd.anki()
+            .configure_note_creation_by_names(
+                "upd_model",
+                "Default",
+                &[
+                    AnkiTermFieldType::Term("Word".to_string()),
+                    AnkiTermFieldType::Sentence("Sentence".to_string()),
+                    AnkiTermFieldType::SentenceAudio("SentenceAudio".to_string()),
+                    AnkiTermFieldType::Image("Picture".to_string()),
+                ],
+                false,
+            )
+            .unwrap();
+
+        let audio_file = base.join("clip_upd.mp3");
+        std::fs::write(&audio_file, b"INMEM_MP3_DATA").unwrap();
+
+        let (note_payload, clean_tags) = ycd
+            .anki()
+            .build_update_note_payload(
+                1700000000123,
+                &NoteUpdateOptions {
+                    sentence: Some("  Nueva frase  ".to_string()),
+                    sentence_audio: Some(audio_file),
+                    image_data: Some(InMemoryMedia {
+                        filename: "clip_upd.webp".to_string(),
+                        data: b"INMEM_WEBP_DATA".to_vec(),
+                    }),
+                    extra_tags: vec![
+                        "mpv".to_string(),
+                        "show ep 1".to_string(),
+                        "mpv".to_string(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let payload = note_payload.expect("expected updateNoteFields payload");
+        assert_eq!(payload["note"]["id"], 1700000000123_i64);
+        assert_eq!(payload["note"]["fields"]["Sentence"], "Nueva frase");
+        assert_eq!(payload["note"]["fields"]["SentenceAudio"], "");
+        assert_eq!(payload["note"]["fields"]["Picture"], "");
+        assert_eq!(payload["note"]["audio"][0]["filename"], "clip_upd.mp3");
+        assert!(payload["note"]["audio"][0].get("path").is_none());
+        assert_eq!(
+            payload["note"]["audio"][0]["data"].as_str(),
+            Some("SU5NRU1fTVAzX0RBVEE=")
+        );
+        assert_eq!(payload["note"]["picture"][0]["filename"], "clip_upd.webp");
+        assert!(payload["note"]["picture"][0].get("path").is_none());
+        assert_eq!(
+            payload["note"]["picture"][0]["data"].as_str(),
+            Some("SU5NRU1fV0VCUF9EQVRB")
+        );
+        assert_eq!(clean_tags, vec!["mpv", "show_ep_1"]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
