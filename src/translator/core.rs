@@ -2844,6 +2844,66 @@ impl Translator {
         enabled_dictionary_map: &FindTermDictionaryMap,
         match_type: TermSourceMatchType,
     ) -> Vec<DatabaseDeinflection> {
+        let mut dictionary_deinflections = Self::_collect_dictionary_deinflections(
+            deinflections_input,
+            enabled_dictionary_map,
+        );
+        self._add_entries_to_deinflections(
+            language,
+            &mut dictionary_deinflections,
+            enabled_dictionary_map,
+            match_type,
+        );
+        dictionary_deinflections
+    }
+
+    fn _collect_dictionary_deinflections(
+        deinflections_input: &[DatabaseDeinflection],
+        enabled_dictionary_map: &FindTermDictionaryMap,
+    ) -> Vec<DatabaseDeinflection> {
+        let mut best_steps: FastHashMap<(&str, &str), usize> = FastHashMap::default();
+        for deinflection_item in deinflections_input {
+            let min_alg_len = deinflection_item
+                .inflection_rule_chain_candidates
+                .iter()
+                .map(|c| c.inflection_rules.len())
+                .min()
+                .unwrap_or(0);
+            let has_empty_alg = min_alg_len == 0;
+            for entry in &deinflection_item.database_entries {
+                if entry
+                    .definitions
+                    .iter()
+                    .any(|def| !matches!(def, TermGlossaryGroupType::Deinflection(_)))
+                {
+                    let key = (
+                        deinflection_item.original_text.as_str(),
+                        deinflection_item.deinflected_text.as_str(),
+                    );
+                    let best = best_steps.entry(key).or_insert(usize::MAX);
+                    *best = (*best).min(min_alg_len);
+                }
+                let use_deinflections = enabled_dictionary_map
+                    .get(&entry.dictionary)
+                    .map(|ed| ed.use_deinflections)
+                    .unwrap_or(true);
+                if has_empty_alg && use_deinflections {
+                    for definition_variant in &entry.definitions {
+                        if let TermGlossaryGroupType::Deinflection(d) = definition_variant {
+                            if !d.form_of.is_empty() {
+                                let key = (
+                                    deinflection_item.original_text.as_str(),
+                                    d.form_of.as_str(),
+                                );
+                                let best = best_steps.entry(key).or_insert(usize::MAX);
+                                *best = (*best).min(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut dictionary_deinflections: Vec<DatabaseDeinflection> = Vec::new();
         for deinflection_item in deinflections_input {
             let DatabaseDeinflection {
@@ -2879,15 +2939,27 @@ impl Translator {
                         if form_of.is_empty() {
                             continue;
                         }
+                        let best_known_steps = best_steps
+                            .get(&(original_text.as_str(), form_of.as_str()))
+                            .copied();
+                        let is_round_trip = form_of.eq_ignore_ascii_case(transformed_text)
+                            || form_of.eq_ignore_ascii_case(original_text);
                         let inflection_rule_chain_candidates: Vec<
                             InternalInflectionRuleChainCandidate,
                         > = algorithm_chains
                             .iter()
-                            .map(|alg_chain_candidate| {
+                            .filter_map(|alg_chain_candidate| {
                                 let alg_inflections = &alg_chain_candidate.inflection_rules;
                                 let source = if alg_inflections.is_empty() {
                                     InflectionSource::Dictionary
                                 } else {
+                                    let chained_steps = alg_inflections.len() + 1;
+                                    if is_round_trip
+                                        || best_known_steps
+                                            .is_some_and(|best| chained_steps > best)
+                                    {
+                                        return None;
+                                    }
                                     InflectionSource::Both
                                 };
                                 let inflection_rule_chain_candidates: SmallVec<[CompactString; 4]> =
@@ -2896,12 +2968,15 @@ impl Translator {
                                         .cloned()
                                         .chain(inflection_rules.iter().map(|rule| CompactString::from(rule.as_str())))
                                         .collect();
-                                InternalInflectionRuleChainCandidate {
+                                Some(InternalInflectionRuleChainCandidate {
                                     source,
                                     inflection_rules: inflection_rule_chain_candidates,
-                                }
+                                })
                             })
                             .collect();
+                        if inflection_rule_chain_candidates.is_empty() {
+                            continue;
+                        }
                         let dictionary_deinflection = Translator::_create_deinflection(
                             original_text,
                             transformed_text,
@@ -2916,12 +2991,6 @@ impl Translator {
                 }
             }
         }
-        self._add_entries_to_deinflections(
-            language,
-            &mut dictionary_deinflections,
-            enabled_dictionary_map,
-            match_type,
-        );
         dictionary_deinflections
     }
 
@@ -4359,6 +4428,211 @@ mod tests {
         assert_eq!(
             chains[1].inflection_rules.as_slice(),
             &[CompactString::from("third-person singular")]
+        );
+    }
+
+    fn make_test_dict_map() -> FindTermDictionaryMap {
+        let mut enabled = FastIndexMap::default();
+        enabled.insert(
+            "wty-de-en".to_string(),
+            FindTermDictionary {
+                index: 0,
+                alias: "wty-de-en".to_string(),
+                allow_secondary_searches: false,
+                parts_of_speech_filter: true,
+                use_deinflections: true,
+            },
+        );
+        enabled
+    }
+
+    fn make_deinflection_entry(term: &str, form_of: &str, rules: &[&str]) -> TermEntry {
+        TermEntry {
+            id: format!("deinf-{term}-{form_of}"),
+            index: 0,
+            match_type: TermSourceMatchType::Exact,
+            match_source: TermSourceMatchSource::Term,
+            term: term.to_string(),
+            reading: String::new(),
+            definition_tags: vec![],
+            term_tags: vec![],
+            rules: vec![],
+            definitions: vec![TermGlossaryGroupType::Deinflection(
+                TermGlossaryDeinflection {
+                    form_of: CompactString::from(form_of),
+                    rules: rules.iter().map(|s| CompactString::from(*s)).collect(),
+                },
+            )],
+            score: 0,
+            dictionary: "wty-de-en".to_string(),
+            sequence: 0,
+        }
+    }
+
+    fn make_content_entry(term: &str) -> TermEntry {
+        TermEntry {
+            id: format!("entry-{term}"),
+            index: 0,
+            match_type: TermSourceMatchType::Exact,
+            match_source: TermSourceMatchSource::Term,
+            term: term.to_string(),
+            reading: String::new(),
+            definition_tags: vec![],
+            term_tags: vec![],
+            rules: vec![],
+            definitions: vec![TermGlossaryGroupType::Content(TermGlossaryContentGroup {
+                html: CompactString::from("def"),
+            })],
+            score: 0,
+            dictionary: "wty-de-en".to_string(),
+            sequence: 0,
+        }
+    }
+
+    #[test]
+    fn collect_dictionary_deinflections_prunes_longer_chained_when_direct_exists() {
+        let enabled = make_test_dict_map();
+
+        let mut direct = Translator::_create_deinflection(
+            "anderen",
+            "anderen",
+            "anderen",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: smallvec![],
+            }],
+        );
+        direct
+            .database_entries
+            .push(make_deinflection_entry("anderen", "anderer", &["dative plural strong"]));
+
+        let mut chained = Translator::_create_deinflection(
+            "anderen",
+            "anderen",
+            "andere",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: smallvec![CompactString::from("adjective declension")],
+            }],
+        );
+        chained.database_entries.push(make_deinflection_entry(
+            "andere",
+            "anderer",
+            &["nominative singular weak all-gender"],
+        ));
+
+        let out = Translator::_collect_dictionary_deinflections(&[direct, chained], &enabled);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].deinflected_text, "anderer");
+        assert_eq!(out[0].inflection_rule_chain_candidates.len(), 1);
+        assert_eq!(
+            out[0].inflection_rule_chain_candidates[0].source,
+            InflectionSource::Dictionary
+        );
+        assert_eq!(
+            out[0].inflection_rule_chain_candidates[0]
+                .inflection_rules
+                .as_slice(),
+            &[CompactString::from("dative plural strong")]
+        );
+    }
+
+    #[test]
+    fn collect_dictionary_deinflections_keeps_chained_when_no_shorter_path() {
+        let enabled = make_test_dict_map();
+
+        let mut chained = Translator::_create_deinflection(
+            "aufgemacht",
+            "aufgemacht",
+            "intermediate",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: smallvec![CompactString::from("adjective declension")],
+            }],
+        );
+        chained.database_entries.push(make_deinflection_entry(
+            "intermediate",
+            "aufmachen",
+            &["past participle"],
+        ));
+
+        let out = Translator::_collect_dictionary_deinflections(&[chained], &enabled);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].deinflected_text, "aufmachen");
+        assert_eq!(
+            out[0].inflection_rule_chain_candidates[0].source,
+            InflectionSource::Both
+        );
+        assert_eq!(
+            out[0].inflection_rule_chain_candidates[0]
+                .inflection_rules
+                .as_slice(),
+            &[
+                CompactString::from("adjective declension"),
+                CompactString::from("past participle"),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_dictionary_deinflections_prunes_round_trip_chained() {
+        let enabled = make_test_dict_map();
+
+        let mut round_trip = Translator::_create_deinflection(
+            "anderer",
+            "anderer",
+            "ander",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: smallvec![CompactString::from("adjective declension")],
+            }],
+        );
+        round_trip.database_entries.push(make_deinflection_entry(
+            "ander",
+            "anderer",
+            &["masculine nominative singular"],
+        ));
+
+        let out = Translator::_collect_dictionary_deinflections(&[round_trip], &enabled);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn collect_dictionary_deinflections_keeps_direct_dict_alongside_exact_match() {
+        let enabled = make_test_dict_map();
+
+        let mut exact = Translator::_create_deinflection(
+            "machen",
+            "machen",
+            "machen",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: smallvec![],
+            }],
+        );
+        exact.database_entries.push(make_content_entry("machen"));
+        exact.database_entries.push(make_deinflection_entry(
+            "machen",
+            "machen",
+            &["plural present"],
+        ));
+
+        let out = Translator::_collect_dictionary_deinflections(&[exact], &enabled);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].deinflected_text, "machen");
+        assert_eq!(
+            out[0].inflection_rule_chain_candidates[0].source,
+            InflectionSource::Dictionary
         );
     }
 }

@@ -179,6 +179,25 @@ pub struct NoteBuildOptions {
     pub allow_duplicates: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct NoteModTimeEntry {
+    #[serde(rename = "noteId")]
+    note_id: isize,
+    #[serde(rename = "mod")]
+    mod_time: i64,
+}
+
+fn pick_latest_modified_note_id(
+    entries: &[NoteModTimeEntry],
+    fallback_ids: &[isize],
+) -> Option<isize> {
+    entries
+        .iter()
+        .max_by_key(|e| (e.mod_time, e.note_id))
+        .map(|e| e.note_id)
+        .or_else(|| fallback_ids.iter().copied().max())
+}
+
 /// Options controlling in-place updates to an existing Anki note's sentence, media, and tags.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteUpdateOptions {
@@ -527,6 +546,29 @@ impl DisplayAnki {
             .notes()
             .find_notes(AnkiQuery::from("added:1"))?;
         Ok(ids.into_iter().max())
+    }
+
+    /// Returns the most recently updated (added or edited in the last day) Anki note ID, if any.
+    pub fn find_latest_updated_note_id(&self) -> Result<Option<isize>, DisplayAnkiError> {
+        let client = self.client.read();
+        let notes = client.notes();
+        let ids = notes.find_notes(AnkiQuery::from("added:1 or edited:1"))?;
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        if ids.len() == 1 {
+            return Ok(ids.into_iter().next());
+        }
+        let payload = anki_direct::generic::GenericRequestBuilder::default()
+            .action("notesModTime".into())
+            .version(notes.version)
+            .params(Some(serde_json::json!({ "notes": ids })))
+            .build()
+            .unwrap();
+        match notes.post_generic_request::<Vec<NoteModTimeEntry>>(payload) {
+            Ok(entries) => Ok(pick_latest_modified_note_id(&entries, &ids)),
+            Err(_) => Ok(ids.into_iter().max()),
+        }
     }
 
     /// Builds the `updateNoteFields` JSON payload and normalized tag list for `note_id`.
@@ -2227,4 +2269,39 @@ mod displayanki {
     //         .delete_notes_by_ids(&note_ids)
     //         .unwrap();
     // }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoteModTimeEntry, pick_latest_modified_note_id};
+
+    #[test]
+    fn pick_latest_modified_note_id_prefers_most_recently_modified() {
+        let entries = vec![
+            NoteModTimeEntry {
+                note_id: 200,
+                mod_time: 1_000,
+            },
+            NoteModTimeEntry {
+                note_id: 100,
+                mod_time: 1_500,
+            },
+        ];
+        assert_eq!(pick_latest_modified_note_id(&entries, &[100, 200]), Some(100));
+
+        let tied = vec![
+            NoteModTimeEntry {
+                note_id: 150,
+                mod_time: 2_000,
+            },
+            NoteModTimeEntry {
+                note_id: 250,
+                mod_time: 2_000,
+            },
+        ];
+        assert_eq!(pick_latest_modified_note_id(&tied, &[150, 250]), Some(250));
+
+        assert_eq!(pick_latest_modified_note_id(&[], &[50, 120]), Some(120));
+        assert_eq!(pick_latest_modified_note_id(&[], &[]), None);
+    }
 }

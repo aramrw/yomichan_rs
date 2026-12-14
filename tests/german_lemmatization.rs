@@ -95,6 +95,29 @@ fn test_german_lemmatization_regressions_from_sao_ep2() {
     // Restore default before remaining checks
     ycd.set_sort_frequency_dictionary(None).unwrap();
 
+    // "anderen" -> "anderer" must not include bogus 2-step "adjective declension" chains
+    // routed through "andere", while preserving direct dictionary deinflection chains.
+    let anderen_res = ycd.search("anderen").unwrap();
+    let anderer_entry = anderen_res
+        .segments
+        .iter()
+        .flat_map(|s| s.entries.iter())
+        .find(|e| e.headwords.iter().any(|hw| hw.term == "anderer"))
+        .expect("Expected 'anderer' entry when looking up 'anderen'");
+    assert!(
+        !anderer_entry.inflection_rule_chain_candidates.is_empty(),
+        "Expected direct dictionary inflection chains for 'anderen' -> 'anderer'"
+    );
+    assert!(
+        !anderer_entry.inflection_rule_chain_candidates.iter().any(|c| {
+            c.inflection_rules
+                .iter()
+                .any(|r| r.name == "adjective declension")
+        }),
+        "Unexpected chained 'adjective declension' rule on 'anderer': {:?}",
+        anderer_entry.inflection_rule_chain_candidates
+    );
+
     // Multi-word sentence must not slice mid-word into separable verb "zumachen"
     let res = ycd.search("Machen wir zusammen!").unwrap();
     let lemmas: Vec<String> = res
