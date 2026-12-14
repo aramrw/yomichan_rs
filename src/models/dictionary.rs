@@ -259,6 +259,20 @@ pub struct TermDefinition {
     pub entries: Vec<TermGlossaryContentGroup>,
 }
 
+impl TermDefinition {
+    /// Returns an iterator over the raw HTML strings for each glossary entry in this definition.
+    #[inline]
+    pub fn html_entries(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.as_html())
+    }
+
+    /// Strips HTML tags from each glossary entry and returns their plain-text representations.
+    #[inline]
+    pub fn plain_text_entries(&self) -> Vec<compact_str::CompactString> {
+        self.entries.iter().map(|entry| entry.to_plain_text()).collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 /// A term pronunciation represents different ways to pronounce one of the headwords.
 pub struct TermPronunciation {
@@ -337,6 +351,47 @@ pub struct TermDictionaryEntry {
     pub pronunciations: Vec<TermPronunciation>,
     /// A list of frequency data points for the term.
     pub frequencies: Vec<TermFrequency>,
+}
+
+/// A helper structure that links a specific dictionary definition to the
+/// headwords (written variants) it applies to.
+///
+/// This is a "view" structure designed for easy rendering of search results.
+pub struct LinkedDefinition<'a> {
+    /// The specific definition/meaning.
+    pub definition: &'a TermDefinition,
+    /// The written variants (headwords) that share this meaning.
+    pub headwords: Vec<&'a TermHeadword>,
+}
+
+impl TermDictionaryEntry {
+    /// An ergonomic helper that iterates over the entry's definitions, automatically
+    /// linking each one to its corresponding headwords.
+    ///
+    /// This removes the need for the user to manually perform index lookups.
+    ///
+    /// # Example
+    /// ```rust,ignore
+    /// for linked in entry.linked_definitions() {
+    ///     println!("Meaning from {}:", linked.definition.dictionary);
+    ///     for headword in linked.headwords {
+    ///         println!("  Variant: {} ({})", headword.term, headword.reading);
+    ///     }
+    /// }
+    /// ```
+    pub fn linked_definitions(&self) -> impl Iterator<Item = LinkedDefinition<'_>> {
+        self.definitions.iter().map(|def| {
+            let headwords = def
+                .headword_indices
+                .iter()
+                .filter_map(|&idx| self.headwords.get(idx))
+                .collect();
+            LinkedDefinition {
+                definition: def,
+                headwords,
+            }
+        })
+    }
 }
 
 impl TermDictionaryEntry {

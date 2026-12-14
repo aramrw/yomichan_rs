@@ -17,8 +17,6 @@ use getset::Getters;
 use getset::MutGetters;
 use getset::Setters;
 use indexmap::IndexMap;
-use native_db::native_db;
-use native_db::ToKey;
 use native_model::native_model;
 use native_model::Model;
 use serde::{Deserialize, Serialize};
@@ -45,13 +43,11 @@ pub struct GlobalDatabaseOptions {
 /// This struct holds all global configuration options for the Yomichan application,
 /// including user profiles, current profile selection, and global Anki settings.
 #[native_model(id = 20, version = 1, with = native_model::postcard_1_0::PostCard)]
-#[native_db]
 #[derive(
     Clone, Debug, PartialEq, Serialize, Deserialize, Default, Getters, MutGetters, Setters,
 )]
 #[getset(get = "pub", get_mut = "pub", set = "pub")]
 pub struct YomichanOptions {
-    #[primary_key]
     id: String,
     /// The version of the Yomichan application.
     pub version: String,
@@ -70,6 +66,28 @@ impl Yomichan {
     /// Returns a pointer to the global `YomichanOptions`.
     pub fn options(&self) -> Ptr<YomichanOptions> {
         self.backend.options.clone()
+    }
+
+    /// Read-only access to the currently active profile.
+    pub fn with_profile<F, R>(&self, f: F) -> ProfileResult<R>
+    where
+        F: FnOnce(&YomichanProfile) -> R,
+    {
+        let opts = self.backend.options.read();
+        let profile_ptr = opts.get_current_profile()?;
+        let profile = profile_ptr.read();
+        Ok(f(&profile))
+    }
+
+    /// Mutably accesses the currently active profile.
+    pub fn with_profile_mut<F, R>(&self, f: F) -> ProfileResult<R>
+    where
+        F: FnOnce(&mut YomichanProfile) -> R,
+    {
+        let opts = self.backend.options.read();
+        let profile_ptr = opts.get_current_profile()?;
+        let mut profile = profile_ptr.write();
+        Ok(f(&mut profile))
     }
 }
 
@@ -275,6 +293,10 @@ impl YomichanProfile {
     /// * `iso` - The ISO 639-1 code for the language (e.g., "ja" for Japanese, "en" for English).
     pub fn set_language(&mut self, iso: &str) {
         self.options.general.language = iso.to_string();
+        self.options.translation.search_resolution = match iso {
+            "ja" | "zh" | "yue" | "ko" => SearchResolution::Letter,
+            _ => SearchResolution::Word,
+        };
     }
 
     /// Extends the profile's dictionary options with new entries.
@@ -384,6 +406,30 @@ impl ProfileOptions {
         let old = self.general.main_dictionary.as_mut_string();
         std::mem::replace(old, new)
     }
+    /// Reorders `self.dictionaries` so keys in `ordered_names` come first in the
+    /// given order (deduplicating duplicates; inserting a disabled default entry if
+    /// a listed name was not yet present in the profile), followed by any remaining
+    /// existing entries in their previous relative order.
+    pub fn reorder_dictionaries(&mut self, ordered_names: &[String]) {
+        let mut old = std::mem::take(&mut self.dictionaries);
+        let mut reordered = IndexMap::with_capacity(old.len().max(ordered_names.len()));
+        for name in ordered_names {
+            if reordered.contains_key(name) {
+                continue;
+            }
+            if let Some((k, v)) = old.shift_remove_entry(name) {
+                reordered.insert(k, v);
+            } else {
+                let mut opts = DictionaryOptions::new(name.clone());
+                opts.enabled = false;
+                reordered.insert(name.clone(), opts);
+            }
+        }
+        for (k, v) in old {
+            reordered.insert(k, v);
+        }
+        self.dictionaries = reordered;
+    }
 }
 impl YomichanProfile {
     /// Gets the main dictionary for this [YomichanProfile]
@@ -400,6 +446,10 @@ impl YomichanProfile {
     }
     pub fn dictionaries_mut(&mut self) -> &mut IndexMap<String, DictionaryOptions> {
         self.options.dictionaries_mut()
+    }
+    /// Reorders this profile's dictionaries to match `ordered_names`.
+    pub fn reorder_dictionaries(&mut self, ordered_names: &[String]) {
+        self.options.reorder_dictionaries(ordered_names);
     }
 }
 
@@ -790,7 +840,7 @@ impl DictionaryOptions {
             enabled: true,
             allow_secondary_searches: false,
             definitions_collapsible: DictionaryDefinitionsCollapsible::Expanded,
-            parts_of_speech_filter: false,
+            parts_of_speech_filter: true,
             use_deinflections: true,
             styles: None,
         }
@@ -899,6 +949,37 @@ pub enum AnkiTermFieldType {
 }
 
 impl AnkiTermFieldType {
+    /// Returns the target Anki field name for this mapping.
+    pub fn field_name(&self) -> &str {
+        match self {
+            AnkiTermFieldType::Term(name)
+            | AnkiTermFieldType::Reading(name)
+            | AnkiTermFieldType::Sentence(name)
+            | AnkiTermFieldType::Definition(name)
+            | AnkiTermFieldType::TermAudio(name)
+            | AnkiTermFieldType::SentenceAudio(name)
+            | AnkiTermFieldType::Image(name)
+            | AnkiTermFieldType::Frequency(name) => name.as_str(),
+        }
+    }
+
+    /// Validates that every mapped field name exists in `model.fields`.
+    pub fn validate_for_model(
+        mappings: &[AnkiTermFieldType],
+        model: &FullModelDetails,
+    ) -> Result<(), AnkiFieldsError> {
+        for mapping in mappings {
+            let field = mapping.field_name();
+            if !model.fields.iter().any(|f| f == field) {
+                return Err(AnkiFieldsError::FieldNotFound {
+                    model: model.name.clone(),
+                    field: field.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Converts a slice of user-provided `FieldIndex` mappings into a persistent,
     /// name-based `Vec<AnkiTermFieldType>`.
     ///
@@ -1086,7 +1167,7 @@ impl GlobalAnkiOptions {
         let map = self.decks_map();
         map.get_index(i)
             .map(|(k, v)| (k.as_str(), v))
-            .ok_or(AnkiFieldsError::ModelOutOfBounds(i))
+            .ok_or(AnkiFieldsError::DeckOutOfBounds(i))
     }
 
     /// Finds a note model by its name.
@@ -1151,6 +1232,9 @@ pub enum AnkiFieldsError {
         index: usize,
         fields_len: usize,
     },
+    /// Indicates that a named field does not exist on the selected Anki model.
+    #[error("[ankimodel::{model}] field '{field}' does not exist")]
+    FieldNotFound { model: String, field: String },
 }
 
 /// Type to cache Anki note creation options.
@@ -1691,5 +1775,71 @@ mod settings_tests {
             result,
             Err(ProfileError::ProfileAlreadyExists { .. })
         ));
+    }
+
+    #[test]
+    fn reorder_dictionaries_preserves_options_and_order() {
+        let mut profile_opts = ProfileOptions::default();
+
+        let mut dict_a = DictionaryOptions::new("Dict A".to_string());
+        dict_a.enabled = true;
+        dict_a.alias = "Alias A".to_string();
+
+        let mut dict_b = DictionaryOptions::new("Dict B".to_string());
+        dict_b.enabled = false;
+        dict_b.alias = "Alias B".to_string();
+
+        let mut dict_c = DictionaryOptions::new("Dict C".to_string());
+        dict_c.enabled = true;
+        dict_c.alias = "Alias C".to_string();
+
+        profile_opts.dictionaries.insert("Dict A".to_string(), dict_a);
+        profile_opts.dictionaries.insert("Dict B".to_string(), dict_b);
+        profile_opts.dictionaries.insert("Dict C".to_string(), dict_c);
+
+        let order = vec![
+            "Dict C".to_string(),
+            "Dict A".to_string(),
+            "Dict C".to_string(),
+            "Unknown".to_string(),
+        ];
+        profile_opts.reorder_dictionaries(&order);
+
+        let keys: Vec<String> = profile_opts.dictionaries.keys().cloned().collect();
+        assert_eq!(keys, vec!["Dict C", "Dict A", "Unknown", "Dict B"]);
+
+        assert!(profile_opts.dictionaries["Dict C"].enabled);
+        assert_eq!(profile_opts.dictionaries["Dict C"].alias, "Alias C");
+        assert!(profile_opts.dictionaries["Dict A"].enabled);
+        assert_eq!(profile_opts.dictionaries["Dict A"].alias, "Alias A");
+        assert!(!profile_opts.dictionaries["Unknown"].enabled);
+        assert!(!profile_opts.dictionaries["Dict B"].enabled);
+        assert_eq!(profile_opts.dictionaries["Dict B"].alias, "Alias B");
+    }
+
+    #[test]
+    fn reorder_dictionaries_survives_native_model_roundtrip() {
+        let mut options = YomichanOptions::new();
+        {
+            let prof_ptr = options.get_current_profile().unwrap();
+            let mut prof = prof_ptr.write_arc();
+            for name in ["Alpha", "Beta", "Gamma"] {
+                prof.dictionaries_mut()
+                    .insert(name.to_string(), DictionaryOptions::new(name.to_string()));
+            }
+            prof.reorder_dictionaries(&[
+                "Gamma".to_string(),
+                "Alpha".to_string(),
+                "Beta".to_string(),
+            ]);
+        }
+
+        let encoded = native_model::encode(&options).expect("encode YomichanOptions");
+        let (decoded, _) =
+            native_model::decode::<YomichanOptions>(encoded).expect("decode YomichanOptions");
+        let prof_ptr = decoded.get_current_profile().unwrap();
+        let prof = prof_ptr.read_arc();
+        let keys: Vec<String> = prof.dictionaries().keys().cloned().collect();
+        assert_eq!(keys, vec!["Gamma", "Alpha", "Beta"]);
     }
 }

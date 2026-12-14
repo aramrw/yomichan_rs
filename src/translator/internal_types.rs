@@ -1,15 +1,17 @@
+use compact_str::CompactString;
 use deinflector::language_d::TextProcessorSetting;
 use deinflector::transformer::InternalInflectionRuleChainCandidate;
-use yomichan_importer::dictionary_database::{TermEntry, TermSourceMatchSource};
-use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use yomichan_importer::dictionary_database::{TermEntry, TermSourceMatchSource};
 
 use crate::models::dictionary::{TermDefinition, TermFrequency, TermHeadword, TermPronunciation};
+use crate::{FastHashSet, FastIndexMap};
 
-pub type TextProcessorRuleChainCandidate = Vec<String>;
+pub type TextProcessorRuleChainCandidate = SmallVec<[CompactString; 4]>;
 
 pub type VariantAndTextProcessorRuleChainCandidatesMap =
-    IndexMap<String, Vec<TextProcessorRuleChainCandidate>>;
+    FastIndexMap<String, Vec<TextProcessorRuleChainCandidate>>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// A dictionary entry for a term or group of terms.
@@ -61,7 +63,7 @@ pub struct DatabaseDeinflection {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DictionaryEntryGroup {
-    pub ids: IndexSet<String>,
+    pub ids: FastHashSet<String>,
     pub dictionary_entries: Vec<InternalTermDictionaryEntry>,
 }
 
@@ -71,4 +73,5 @@ pub struct FindInternalTermsResult {
     pub original_text_length: i128,
 }
 
-pub type TextCache = IndexMap<String, IndexMap<String, IndexMap<TextProcessorSetting, String>>>;
+pub type TextCache =
+    FastIndexMap<String, FastIndexMap<String, FastIndexMap<TextProcessorSetting, String>>>;

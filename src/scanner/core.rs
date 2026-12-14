@@ -1,75 +1,31 @@
-use std::{cmp, collections::HashSet, sync::Arc};
+use std::{cmp, sync::Arc};
 
-use indexmap::IndexMap;
+use crate::{FastHashSet, FastIndexMap};
 
+use serde::{Deserialize, Serialize};
 use yomichan_importer::dictionary_database::TermSourceMatchType;
 
 use crate::{
     backend::FindTermsDetails,
     database::DictionaryService,
-    // these do not exist in importer
     models::dictionary::{TermDictionaryEntry, TermSource},
     settings::core::ProfileOptions,
     translator::core::{FindTermsMode, FindTermsResult, Translator},
-    Yomichan,
 };
 
-impl Yomichan {
-    /// Searches for dictionary terms within a given text and returns a structured, display-ready result.
-    ///
-    /// This is the primary method for performing a "frontend" search. It takes a string of text,
-    /// processes it based on the currently configured language and settings, and returns a `Vec`
-    /// of `TermSearchResultsSegment`. Each segment represents a piece of the original text,
-    /// either as a recognized term with its associated dictionary entries or as unrecognized text.
-    ///
-    /// The method uses a "longest match" algorithm to ensure that longer terms are prioritized
-    /// (e.g., "日本語" is matched over "日本").
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The text to search (e.g., a sentence or a single word).
-    ///
-    /// # Returns
-    ///
-    /// An `Option<Vec<TermSearchResultsSegment>>`.
-    /// - `Some(Vec<TermSearchResultsSegment>)` if the search was successful. The vector represents
-    ///   the segmented input text.
-    /// - `None` if the current user profile cannot be accessed.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use yomichan_rs::Yomichan;
-    /// # use std::sync::{LazyLock, RwLock};
-    /// #
-    /// # static YCD: LazyLock<Yomichan> = LazyLock::new(|| {
-    /// #     let mut ycd = Yomichan::new("path/to/db").unwrap();
-    /// #     ycd.set_language("ja").unwrap();
-    /// #     RwLock::new(ycd)
-    /// # });
-    ///
-    /// let mut ycd = &YCD;
-    /// let text = "美味しいビールを飲む";
-    ///
-    /// if let Some(segments) = ycd.search(text) {
-    ///     for segment in segments {
-    ///         if let Some(results) = segment.results {
-    ///             println!("Found term: '{}'", segment.text);
-    ///             // Further process `results.dictionary_entries`
-    ///         } else {
-    ///             println!("Unrecognized: '{}'", segment.text);
-    ///         }
-    ///     }
-    /// }
-    /// ```
-    pub fn search(&self, text: &str) -> Option<Vec<TermSearchResultsSegment>> {
-        let profile = self.backend.get_current_profile().ok()?;
-        let profile = profile.read();
-        let opts = profile.options();
-        let res = self.backend.scanner.search_sentence(text, opts)?;
-        Some(SentenceParser::parse(res))
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SearchSegment {
+    pub text: String,
+    pub entries: Vec<TermDictionaryEntry>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub segments: Vec<SearchSegment>,
+    pub original_text: String,
+}
+
+// (Implementation moved to lib.rs)
 
 /// Represents one chunk of a parsed sentence, ready for display.
 ///
@@ -86,7 +42,7 @@ pub struct TermSearchResultsSegment {
     pub results: Option<Arc<TermSearchResults>>,
 }
 
-struct SentenceParser {}
+pub struct SentenceParser {}
 impl SentenceParser {
     /// Parses the flat list of dictionary entries from `TermSearchResults`
     /// into a structured `Vec<TermSearchResultsSegment>` using a "longest match" algorithm.
@@ -98,16 +54,15 @@ impl SentenceParser {
     ///
     /// # Returns
     /// A vector of `TermSearchResultsSegment`s that represent the sentence, broken down
-    pub fn parse(results: TermSearchResults) -> Vec<TermSearchResultsSegment> {
+    pub fn parse_to_structured(results: TermSearchResults) -> Vec<SearchSegment> {
         if results.dictionary_entries.is_empty() {
-            return vec![TermSearchResultsSegment {
+            return vec![SearchSegment {
                 text: results.sentence.text,
-                results: None,
+                entries: vec![],
             }];
         }
 
-        // --- Step 1: Group dictionary entries by their original source text ---
-        let mut grouped_by_source = IndexMap::<String, Vec<TermDictionaryEntry>>::new();
+        let mut grouped_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
         for entry in results.dictionary_entries {
             if let Some(source) = Self::find_primary_source(&entry) {
                 grouped_by_source
@@ -117,16 +72,17 @@ impl SentenceParser {
             }
         }
 
-        // --- Step 2: Segment the sentence using the "longest match" algorithm ---
         let sentence_text = &results.sentence.text;
-        let mut parsed_sentence: Vec<TermSearchResultsSegment> = Vec::new();
-        let mut current_pos = 0;
+        let mut parsed_sentence: Vec<SearchSegment> = Vec::new();
+        let mut char_indices: Vec<(usize, char)> = sentence_text.char_indices().collect();
+        let mut current_idx = 0;
 
         let mut match_keys: Vec<_> = grouped_by_source.keys().cloned().collect();
         match_keys.sort_by_key(|b| std::cmp::Reverse(b.len()));
 
-        while current_pos < sentence_text.len() {
-            let remaining_text = &sentence_text[current_pos..];
+        while current_idx < char_indices.len() {
+            let start_byte = char_indices[current_idx].0;
+            let remaining_text = &sentence_text[start_byte..];
 
             let best_match = match_keys
                 .iter()
@@ -135,9 +91,7 @@ impl SentenceParser {
             if let Some(found_key) = best_match {
                 let entries_for_key = grouped_by_source.get(found_key).unwrap();
 
-                // --- CORRECT FIX LOCATION ---
-                // Deduplicate the entries for this specific segment.
-                let mut seen_entries = HashSet::new();
+                let mut seen_entries = FastHashSet::default();
                 let unique_entries: Vec<TermDictionaryEntry> = entries_for_key
                     .iter()
                     .filter(|entry| {
@@ -145,40 +99,79 @@ impl SentenceParser {
                             (entry.headwords.first(), entry.definitions.first())
                         {
                             let key = (headword.term.clone(), definition.id.clone());
-                            // `insert` returns true if the key was new. We keep the entry only if it's new.
                             seen_entries.insert(key)
                         } else {
-                            // Don't keep malformed entries
                             false
                         }
                     })
                     .cloned()
                     .collect();
-                // --- END FIX ---
 
-                let segment_results = TermSearchResults {
-                    // Use the clean, unique list of entries
-                    dictionary_entries: unique_entries,
-                    sentence: results.sentence.clone(),
-                };
-
-                parsed_sentence.push(TermSearchResultsSegment {
+                parsed_sentence.push(SearchSegment {
                     text: found_key.clone(),
-                    results: Some(Arc::new(segment_results)),
+                    entries: unique_entries,
                 });
 
-                current_pos += found_key.len();
+                let chars_to_skip = found_key.chars().count();
+                current_idx += chars_to_skip;
             } else {
-                let char_str = remaining_text.chars().next().unwrap().to_string();
-                parsed_sentence.push(TermSearchResultsSegment {
-                    text: char_str.clone(),
-                    results: None,
+                let char_str = char_indices[current_idx].1.to_string();
+                parsed_sentence.push(SearchSegment {
+                    text: char_str,
+                    entries: vec![],
                 });
-                current_pos += char_str.len();
+                current_idx += 1;
             }
         }
 
         parsed_sentence
+    }
+
+    /// Parses only the longest matching segment starting at byte 0 of `results.sentence.text`.
+    pub fn parse_first_segment(results: TermSearchResults) -> Option<SearchSegment> {
+        if results.dictionary_entries.is_empty() {
+            return None;
+        }
+
+        let mut grouped_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
+        for entry in results.dictionary_entries {
+            if let Some(source) = Self::find_primary_source(&entry) {
+                grouped_by_source
+                    .entry(source.original_text.clone())
+                    .or_default()
+                    .push(entry);
+            }
+        }
+
+        let sentence_text = &results.sentence.text;
+        let best_key = grouped_by_source
+            .keys()
+            .filter(|key| sentence_text.starts_with(key.as_str()))
+            .max_by_key(|key| key.len())?
+            .clone();
+
+        let entries_for_key = grouped_by_source.swap_remove(&best_key)?;
+        let mut seen_entries = FastHashSet::default();
+        let mut unique_entries = Vec::with_capacity(entries_for_key.len());
+        for entry in entries_for_key {
+            if let (Some(headword), Some(definition)) =
+                (entry.headwords.first(), entry.definitions.first())
+            {
+                let key = (headword.term.clone(), definition.id.clone());
+                if seen_entries.insert(key) {
+                    unique_entries.push(entry);
+                }
+            }
+        }
+
+        if unique_entries.is_empty() {
+            return None;
+        }
+
+        Some(SearchSegment {
+            text: best_key,
+            entries: unique_entries,
+        })
     }
 
     /// Helper to find the primary source text for a dictionary entry.
@@ -196,7 +189,7 @@ impl SentenceParser {
 ///
 /// * text the full unchanged string looked up
 /// * offset: The character offset of the original search text within the full sentence text.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Sentence {
     pub text: String,
     pub offset: usize,
@@ -211,7 +204,7 @@ pub struct Sentence {
 ///
 /// The `SentenceParser` consumes this struct to produce the final, segmented
 /// display output (`Vec<TermSearchResultsSegment>`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TermSearchResults {
     /// A flat list of all dictionary entries that matched the searched term.
     ///
@@ -226,6 +219,13 @@ pub struct TermSearchResults {
 pub enum BuildNoteError {
     #[error("current profile has no anki deck selected")]
     NoDeckSelected,
+}
+
+#[inline]
+fn slice_up_to_chars(text: &str, max_chars: usize) -> &str {
+    text.char_indices()
+        .nth(max_chars)
+        .map_or(text, |(idx, _)| &text[..idx])
 }
 
 /// Scans text to find dictionary terms and sentence context.
@@ -266,6 +266,41 @@ impl TextScanner {
         }
     }
 
+    /// Clears cached database tag lookups inside the translator.
+    pub(crate) fn clear_caches(&self) {
+        self.translator.clear_dbtag_caches();
+    }
+
+    #[inline]
+    fn effective_scan_len(&self, language: &str) -> usize {
+        match language {
+            "ja" | "zh" | "yue" | "ko" => self.scan_len,
+            _ => self.scan_len.max(48),
+        }
+    }
+
+    /// Scans only the beginning (offset 0) of `text` up to the effective scan length,
+    /// avoiding full-sentence multi-offset scanning for single-word hover lookups.
+    pub fn search_at_start(
+        &self,
+        text: &str,
+        options: &ProfileOptions,
+    ) -> Option<TermSearchResults> {
+        let max_chars = self.effective_scan_len(options.general.language.as_str());
+        let capped = slice_up_to_chars(text, max_chars);
+        if capped.is_empty() {
+            return None;
+        }
+        let find_result = self.find_term_dictionary_entries(capped, options)?;
+        Some(TermSearchResults {
+            dictionary_entries: find_result.dictionary_entries,
+            sentence: Sentence {
+                text: capped.to_string(),
+                offset: 0,
+            },
+        })
+    }
+
     /// Scans an entire sentence to find all possible dictionary terms within it.
     ///
     /// This method implements the core logic for the full-sentence analysis view.
@@ -285,6 +320,7 @@ impl TextScanner {
         options: &ProfileOptions,
     ) -> Option<TermSearchResults> {
         let mut all_entries: Vec<TermDictionaryEntry> = Vec::new();
+        let max_chars = self.effective_scan_len(options.general.language.as_str());
 
         // A helper closure to avoid duplicating the API call logic.
         let find_and_extend = |text_slice: &str, all_entries: &mut Vec<TermDictionaryEntry>| {
@@ -297,24 +333,29 @@ impl TextScanner {
         // Use a language-specific scanning strategy.
         match options.general.language.as_str() {
             // For non-spaced languages, a search must be started from every position.
-            "ja" | "zh" | "ko" => {
+            "ja" | "zh" | "yue" | "ko" => {
                 for (i, _) in sentence_text.char_indices() {
-                    find_and_extend(&sentence_text[i..], &mut all_entries);
+                    find_and_extend(
+                        slice_up_to_chars(&sentence_text[i..], max_chars),
+                        &mut all_entries,
+                    );
                 }
             }
 
-            // For spaced languages, we can optimize by only searching from the start of words.
-            // This preserves the original string slicing, which is vital for the SentenceParser.
+            // For spaced languages, start a search at each word boundary (after whitespace or
+            // punctuation like quotes/commas/parens) rather than mid-word.
             _ => {
-                let mut last_char_was_whitespace = true;
+                let mut last_char_was_sep = true;
                 for (i, c) in sentence_text.char_indices() {
-                    let is_whitespace = c.is_whitespace();
-                    if !is_whitespace && last_char_was_whitespace {
-                        // This character is the start of a new word.
-                        // We search the rest of the string from this point.
-                        find_and_extend(&sentence_text[i..], &mut all_entries);
+                    let is_sep =
+                        c.is_whitespace() || (!c.is_alphanumeric() && c != '-' && c != '\'' && c != '’');
+                    if !is_sep && last_char_was_sep {
+                        find_and_extend(
+                            slice_up_to_chars(&sentence_text[i..], max_chars),
+                            &mut all_entries,
+                        );
                     }
-                    last_char_was_whitespace = is_whitespace;
+                    last_char_was_sep = is_sep;
                 }
             }
         }
@@ -559,8 +600,88 @@ impl TextScanner {
 
 #[cfg(test)]
 mod textscanner {
+    use super::{slice_up_to_chars, Sentence, SentenceParser, TermSearchResults};
+    use crate::models::dictionary::{TermDefinition, TermDictionaryEntry, TermHeadword, TermSource};
     use crate::utils::test_utils::{self, YCD};
     use std::{fs::OpenOptions, io::Write};
+    use yomichan_importer::dictionary_database::{TermSourceMatchSource, TermSourceMatchType};
+
+    #[test]
+    fn slice_up_to_chars_respects_char_boundaries() {
+        assert_eq!(slice_up_to_chars("hello", 3), "hel");
+        assert_eq!(slice_up_to_chars("hello", 10), "hello");
+        assert_eq!(slice_up_to_chars("日本語テスト", 3), "日本語");
+        assert_eq!(slice_up_to_chars("日本語", 0), "");
+    }
+
+    fn dummy_entry(original_text: &str, term: &str, def_id: &str) -> TermDictionaryEntry {
+        TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: vec![],
+            inflection_rule_chain_candidates: vec![],
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: "TestDict".to_string(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: true,
+            max_original_text_length: original_text.len(),
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: term.to_string(),
+                reading: String::new(),
+                sources: vec![TermSource {
+                    original_text: original_text.to_string(),
+                    transformed_text: original_text.to_string(),
+                    deinflected_text: term.to_string(),
+                    match_type: TermSourceMatchType::Exact,
+                    match_source: TermSourceMatchSource::Term,
+                    is_primary: true,
+                }],
+                tags: vec![],
+                word_classes: vec![],
+            }],
+            definitions: vec![TermDefinition {
+                id: def_id.to_string(),
+                index: 0,
+                headword_indices: vec![0],
+                dictionary: "TestDict".to_string(),
+                dictionary_index: 0,
+                dictionary_alias: "TestDict".to_string(),
+                score: 0,
+                frequency_order: 0,
+                sequences: vec![],
+                is_primary: true,
+                tags: vec![],
+                entries: vec![],
+            }],
+            pronunciations: vec![],
+            frequencies: vec![],
+        }
+    }
+
+    #[test]
+    fn parse_first_segment_picks_longest_prefix_and_dedups() {
+        let results = TermSearchResults {
+            dictionary_entries: vec![
+                dummy_entry("日本", "日本", "d1"),
+                dummy_entry("日本語", "日本語", "d2"),
+                dummy_entry("日本語", "日本語", "d2"),
+                dummy_entry("日本語", "日本語", "d3"),
+                dummy_entry("本語", "本語", "d4"),
+            ],
+            sentence: Sentence {
+                text: "日本語テスト".to_string(),
+                offset: 0,
+            },
+        };
+        let seg = SentenceParser::parse_first_segment(results).expect("expected segment");
+        assert_eq!(seg.text, "日本語");
+        assert_eq!(seg.entries.len(), 2);
+        assert_eq!(seg.entries[0].definitions[0].id, "d2");
+        assert_eq!(seg.entries[1].definitions[0].id, "d3");
+    }
 
     #[test]
     fn search_dbg() {
@@ -568,7 +689,7 @@ mod textscanner {
         ycd.set_language("es").unwrap();
         let sentence = "bueno";
         let res = ycd.search(sentence);
-        if res.is_none() {
+        if res.is_err() {
             panic!("{sentence} didnt match any terms from the database");
         }
         dbg!(res);
@@ -580,33 +701,33 @@ mod textscanner {
         let ycd = &YCD;
         ycd.set_language("ja").unwrap();
         let res = ycd.search("晩餐");
-        let Some(res) = res else {
+        let Ok(res) = res else {
             panic!("search test failed");
         };
-        for segment in &res {
-            let Some(results) = &segment.results else {
-                continue;
-            };
-            let entries = &results.dictionary_entries;
-            for entry in entries {
-                let defs = &entry.definitions;
-                for def in defs {
-                    let gloss = def.entries.clone();
-                    for content in gloss.iter() {
-                        let path = test_utils::TEST_PATHS
-                            .tests_dir
-                            .join("search")
-                            .with_extension("json");
-                        let mut file = OpenOptions::new()
-                            .append(true)
-                            .create(true)
-                            .open(path)
-                            .unwrap();
-                        file.write_all(content.plain_text.as_bytes()).unwrap();
-                    }
-                }
-            }
-        }
+        // for segment in &res {
+        //     let Some(results) = &segment.results else {
+        //         continue;
+        //     };
+        //     let entries = &results.dictionary_entries;
+        //     for entry in entries {
+        //         let defs = &entry.definitions;
+        //         for def in defs {
+        //             let gloss = def.entries.clone();
+        //             for content in gloss.iter() {
+        //                 let path = test_utils::TEST_PATHS
+        //                     .tests_dir
+        //                     .join("search")
+        //                     .with_extension("json");
+        //                 let mut file = OpenOptions::new()
+        //                     .append(true)
+        //                     .create(true)
+        //                     .open(path)
+        //                     .unwrap();
+        //                 file.write_all(content.plain_text.as_bytes()).unwrap();
+        //             }
+        //         }
+        //     }
+        // }
     }
 }
 
@@ -638,7 +759,11 @@ mod dbtests {
         }
         let tdcs = &*test_utils::TEST_PATHS.test_dicts_dir;
         let ycd = Yomichan::new(td).unwrap();
-        let paths = [/* tdcs.join("kotobankesjp") */ tdcs.join("wty-es-en")];
+        let paths = [
+            tdcs.join("kotobankesjp"),
+            tdcs.join("wty-es-en"),
+            //tdcs.join("daijirin_dyb.zip"),
+        ];
 
         // remove any non-existant paths
         // use any dictionary you want without breaking upstream

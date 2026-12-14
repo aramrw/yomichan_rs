@@ -2,7 +2,6 @@ pub mod errors;
 pub mod test_utils;
 
 use derive_more::{Deref, DerefMut};
-use native_db::*;
 use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, RawRwLock, RwLock};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -40,17 +39,6 @@ pub type PtrWGaurd<T> = ArcRwLockWriteGuard<RawRwLock, T>;
 #[derive(Deref, DerefMut)]
 pub struct Ptr<T>(Arc<RwLock<T>>);
 
-impl<T: ToKey> ToKey for Ptr<T> {
-    fn to_key(&self) -> Key {
-        // get exclusive read & write access before writing to the database
-        let ptr = &*self.clone().write_arc();
-        ptr.to_key()
-    }
-    fn key_names() -> Vec<String> {
-        vec!["Ptr".into(), "YomichanPtr".into()]
-    }
-}
-
 impl<T> Ptr<T> {
     pub fn new(val: T) -> Self {
         Ptr(Arc::new(RwLock::new(val)))
@@ -61,7 +49,10 @@ impl<T> Ptr<T> {
     ///
     /// # Example
     /// ```
-    /// let name = my_ptr.with(|data| data.name.clone());
+    /// # use yomichan_rs::utils::Ptr;
+    /// # struct Data { name: String }
+    /// # let my_ptr = Ptr::new(Data { name: "test".to_string() });
+    /// let name = my_ptr.with_ptr(|data| data.name.clone());
     /// ```
     pub fn with_ptr<F, R>(&self, f: F) -> R
     where
@@ -77,6 +68,9 @@ impl<T> Ptr<T> {
     /// # Example
     ///
     /// ```
+    /// # use yomichan_rs::utils::Ptr;
+    /// # struct Data { counter: i32 }
+    /// # let my_ptr = Ptr::new(Data { counter: 0 });
     /// my_ptr.with_ptr_mut(|data| {
     ///     data.counter += 1;
     /// });

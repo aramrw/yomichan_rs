@@ -50,9 +50,9 @@
 //! ]).unwrap();
 //! ```
 
-#[cfg(feature = "anki")]
-use crate::database::dictionary_database::DictionaryDatabase;
 use crate::{
+    anki::glossary_html::format_glossary_html_with_styles,
+    database::DictionaryService,
     settings::core::{
         AnkiFields, AnkiFieldsError, AnkiOptions, AnkiTermFieldType, DecksMap, FieldIndex,
         NoteModelsMap, ProfileError, ProfileResult, YomichanOptions,
@@ -60,8 +60,17 @@ use crate::{
     utils::errors::error_helpers,
     Ptr, TermDictionaryEntry,
 };
-use anki_direct::{error::AnkiResult, notes::Note, AnkiClient};
+use anki_direct::{
+    anki::AnkiQuery,
+    error::AnkiResult,
+    notes::{Media, MediaBuilder, MediaSource, Note},
+    AnkiClient,
+};
 use getset::Getters;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // Important !: ONLY EVER USE parking_lot pointers!
 
@@ -74,7 +83,7 @@ pub enum DisplayAnkiError {
     #[error("[{}]", 
         error_helpers::fmterr_module(vec!["error", "display-anki", "database"]))
     ]
-    Database(#[from] native_db::db_type::Error),
+    Database(String),
     #[error("AnkiConnect error: {0}")]
     AnkiConnect(#[from] anki_direct::error::AnkiError),
     #[error("Model '{0}' not found")]
@@ -95,31 +104,244 @@ pub enum DisplayAnkiError {
     Custom(String),
 }
 
-#[derive(Clone, Getters, Debug)]
+#[derive(Clone, Getters)]
 #[getset(get = "pub")]
 pub struct DisplayAnki {
     client: Ptr<AnkiClient>,
     /// a [Ptr] to the global options
     options: Ptr<YomichanOptions>,
+    #[getset(skip)]
+    db: Option<Arc<dyn DictionaryService>>,
+}
+
+impl std::fmt::Debug for DisplayAnki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayAnki")
+            .field("client", &self.client)
+            .field("options", &self.options)
+            .field("has_db", &self.db.is_some())
+            .finish()
+    }
+}
+
+/// Scheduling-derived vocabulary knowledge state for a lemma in Anki.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KnowledgeState {
+    #[default]
+    Unknown,
+    New,
+    Learning,
+    Review,
+    Mature,
+}
+
+/// Aggregated Anki scheduling metadata for a lemma across all its cards.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LemmaKnowledge {
+    pub state: KnowledgeState,
+    pub interval: i32,
+    pub reps: i32,
+    pub lapses: i32,
+    pub card_count: usize,
+}
+
+/// Formatting style for rendered Anki definition and frequency fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefinitionFormat {
+    #[default]
+    Html,
+    PlainText,
+}
+
+/// Raw media bytes with a filename, attached directly without reading from disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InMemoryMedia {
+    pub filename: String,
+    pub data: Vec<u8>,
+}
+
+/// Options controlling how a [`TermDictionaryEntry`] is converted into an Anki [`Note`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteBuildOptions {
+    pub sentence: Option<String>,
+    pub definition_format: DefinitionFormat,
+    pub definition_override: Option<String>,
+    pub term_audio: Option<PathBuf>,
+    pub sentence_audio: Option<PathBuf>,
+    pub image: Option<PathBuf>,
+    pub sentence_audio_data: Option<InMemoryMedia>,
+    pub image_data: Option<InMemoryMedia>,
+    pub extra_tags: Vec<String>,
+    pub deck_override: Option<String>,
+    pub model_override: Option<String>,
+    pub allow_duplicates: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NoteModTimeEntry {
+    #[serde(rename = "noteId")]
+    note_id: isize,
+    #[serde(rename = "mod")]
+    mod_time: i64,
+}
+
+fn pick_latest_modified_note_id(
+    entries: &[NoteModTimeEntry],
+    fallback_ids: &[isize],
+) -> Option<isize> {
+    entries
+        .iter()
+        .max_by_key(|e| (e.mod_time, e.note_id))
+        .map(|e| e.note_id)
+        .or_else(|| fallback_ids.iter().copied().max())
+}
+
+/// Options controlling in-place updates to an existing Anki note's sentence, media, and tags.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteUpdateOptions {
+    pub sentence: Option<String>,
+    pub sentence_audio: Option<PathBuf>,
+    pub image: Option<PathBuf>,
+    pub sentence_audio_data: Option<InMemoryMedia>,
+    pub image_data: Option<InMemoryMedia>,
+    pub extra_tags: Vec<String>,
+}
+
+/// Replaces global Anki maps while remapping every profile's selected deck/model indices
+/// to keep pointing at the same deck/model names when AnkiConnect returns a different ordering.
+pub(crate) fn apply_updated_anki_maps(
+    opts: &mut YomichanOptions,
+    latest_models: NoteModelsMap,
+    latest_decks: DecksMap,
+) {
+    let saved_selections: Vec<(String, Option<String>, Option<String>)> = {
+        let global_anki = opts.anki().read();
+        opts.profiles()
+            .iter()
+            .map(|(name, pf_ptr)| {
+                let pf = pf_ptr.read();
+                let (deck_name, model_name) = match pf.anki_options().anki_fields() {
+                    Some(fields) => (
+                        global_anki
+                            .decks_map()
+                            .get_index(*fields.selected_deck())
+                            .map(|(k, _)| k.clone()),
+                        global_anki
+                            .note_models_map()
+                            .get_index(*fields.selected_model())
+                            .map(|(k, _)| k.clone()),
+                    ),
+                    None => (None, None),
+                };
+                (name.clone(), deck_name, model_name)
+            })
+            .collect()
+    };
+
+    {
+        let mut global_anki_opts = opts.anki_mut().write();
+        *global_anki_opts.note_models_map_mut() = latest_models;
+        *global_anki_opts.decks_map_mut() = latest_decks;
+    }
+
+    let global_anki = opts.anki().read();
+    for (profile_name, deck_name, model_name) in saved_selections {
+        let Some(pf_ptr) = opts.profiles().get(&profile_name) else {
+            continue;
+        };
+        let mut pf = pf_ptr.write();
+        let Some(fields) = pf.anki_options_mut().anki_fields_mut() else {
+            continue;
+        };
+        if let Some(d_name) = deck_name {
+            if let Ok((new_idx, _, _)) = global_anki.find_deck_by_name(&d_name) {
+                fields.set_selected_deck(new_idx);
+            }
+        }
+        if let Some(m_name) = model_name {
+            if let Ok((new_idx, _, _)) = global_anki.find_model_by_name(&m_name) {
+                fields.set_selected_model(new_idx);
+            }
+        }
+    }
 }
 
 /// Setup Impl
 impl DisplayAnki {
     pub fn new_auto(port: &str, options: Ptr<YomichanOptions>) -> AnkiResult<Self> {
         let client = AnkiClient::new_port(port)?.into();
-        let res = Self { client, options };
+        let res = Self {
+            client,
+            options,
+            db: None,
+        };
         Ok(res)
     }
     pub fn new_sync(port: &str, version: u8, options: Ptr<YomichanOptions>) -> Self {
         Self {
             client: AnkiClient::new_port_version(port, version).into(),
             options,
+            db: None,
         }
     }
     pub fn default_latest(options: Ptr<YomichanOptions>) -> Self {
         Self {
             client: AnkiClient::default().into(),
             options,
+            db: None,
+        }
+    }
+
+    pub fn default_latest_with_db(
+        options: Ptr<YomichanOptions>,
+        db: Arc<dyn DictionaryService>,
+    ) -> Self {
+        Self {
+            client: AnkiClient::default().into(),
+            options,
+            db: Some(db),
+        }
+    }
+
+    /// Loads per-dictionary raw `styles.css` from the backing dictionary database, if attached.
+    pub fn load_dictionary_styles(&self) -> HashMap<String, String> {
+        let Some(db) = &self.db else {
+            return HashMap::new();
+        };
+        db.get_dictionary_summaries()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !s.styles.trim().is_empty())
+            .map(|s| (s.title, s.styles))
+            .collect()
+    }
+
+    /// Formats all definitions of an entry using dictionary styles from the attached database.
+    pub fn format_entry_definitions(
+        &self,
+        entry: &TermDictionaryEntry,
+        format: DefinitionFormat,
+    ) -> String {
+        match format {
+            DefinitionFormat::Html => {
+                let styles = self.load_dictionary_styles();
+                format_definitions_with_styles(entry, format, &styles)
+            }
+            DefinitionFormat::PlainText => format_definitions(entry, format),
+        }
+    }
+
+    /// Updates the AnkiConnect port used by the underlying [`AnkiClient`] and records it
+    /// on the currently active profile.
+    pub fn set_port(&self, port: &str) {
+        *self.client.write_arc() = AnkiClient::new_port_version(port, 6);
+        if let Ok(profile_ptr) = self.options.read().get_current_profile() {
+            profile_ptr
+                .write()
+                .anki_options_mut()
+                .set_server(port.to_string());
         }
     }
 }
@@ -147,7 +369,8 @@ impl DisplayAnki {
     }
 
     /// Updates in memory [anki_direct::cache::Cache] & [YomichanOptions]
-    /// to contain up to date note & deck models. Does not persist to db.
+    /// to contain up to date note & deck models while preserving each profile's
+    /// chosen deck/model names even if index ordering shifts. Does not persist to db.
     ///
     /// To persist to the database, call [Yomichan::update_options]
     pub fn update_all_anki_maps(&self) -> AnkiResult<()> {
@@ -166,10 +389,7 @@ impl DisplayAnki {
         let latest_decks: DecksMap = latest_decks.into();
 
         self.options().with_ptr_mut(|opts: &mut YomichanOptions| {
-            // Borrow, use, and implicitly drop all in one line.
-            let mut global_anki_opts = opts.anki_mut().write();
-            *global_anki_opts.note_models_map_mut() = latest_models;
-            *global_anki_opts.decks_map_mut() = latest_decks;
+            apply_updated_anki_maps(opts, latest_models, latest_decks);
         });
         Ok(())
     }
@@ -269,6 +489,19 @@ impl DisplayAnki {
         Ok(())
     }
 
+    /// Sets the Anki tags for the current profile.
+    pub fn set_tags(&self, tags: Vec<String>) -> Result<(), DisplayAnkiError> {
+        let profile_ptr = self.options.read().get_current_profile()?;
+        let mut profile_guard = profile_ptr.write();
+        profile_guard.anki_options_mut().set_tags(tags);
+        Ok(())
+    }
+
+    /// Returns the Anki tags configured on the current profile.
+    pub fn tags(&self) -> Result<Vec<String>, DisplayAnkiError> {
+        Ok(self.with_anki_options(|opts| opts.tags().clone())?)
+    }
+
     /// Builds a note from a dictionary entry and adds it to Anki.
     pub fn add_entry(
         &self,
@@ -280,22 +513,443 @@ impl DisplayAnki {
         Ok(ids.into_iter().map(|id| id as usize).collect())
     }
 
-    pub fn build_note_from_entry(
+    /// Adds one or more pre-built notes to Anki, returning `None` for duplicates/rejected entries.
+    pub fn add_notes(&self, notes: &[Note]) -> Result<Vec<Option<isize>>, DisplayAnkiError> {
+        if notes.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.client.read().notes().add_notes_allow_partial(notes)?)
+    }
+
+    /// Adds pre-built notes to Anki, optionally forcing `allowDuplicate = true` on each note
+    /// so duplicates are created as new notes rather than rejected or overwritten.
+    pub fn add_notes_with_options(
+        &self,
+        notes: &[Note],
+        allow_duplicates: bool,
+    ) -> Result<Vec<Option<isize>>, DisplayAnkiError> {
+        if !allow_duplicates {
+            return self.add_notes(notes);
+        }
+        let mut adjusted = notes.to_vec();
+        for note in &mut adjusted {
+            note.set_allow_duplicate(true);
+        }
+        self.add_notes(&adjusted)
+    }
+
+    /// Returns the newest Anki note ID created in the last day (`added:1`), if any.
+    pub fn find_latest_note_id(&self) -> Result<Option<isize>, DisplayAnkiError> {
+        let ids = self
+            .client
+            .read()
+            .notes()
+            .find_notes(AnkiQuery::from("added:1"))?;
+        Ok(ids.into_iter().max())
+    }
+
+    /// Returns the most recently updated (added or edited in the last day) Anki note ID, if any.
+    pub fn find_latest_updated_note_id(&self) -> Result<Option<isize>, DisplayAnkiError> {
+        let client = self.client.read();
+        let notes = client.notes();
+        let ids = notes.find_notes(AnkiQuery::from("added:1 or edited:1"))?;
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        if ids.len() == 1 {
+            return Ok(ids.into_iter().next());
+        }
+        let payload = anki_direct::generic::GenericRequestBuilder::default()
+            .action("notesModTime".into())
+            .version(notes.version)
+            .params(Some(serde_json::json!({ "notes": ids })))
+            .build()
+            .unwrap();
+        match notes.post_generic_request::<Vec<NoteModTimeEntry>>(payload) {
+            Ok(entries) => Ok(pick_latest_modified_note_id(&entries, &ids)),
+            Err(_) => Ok(ids.into_iter().max()),
+        }
+    }
+
+    /// Builds the `updateNoteFields` JSON payload and normalized tag list for `note_id`.
+    fn build_update_note_payload(
+        &self,
+        note_id: isize,
+        opts: &NoteUpdateOptions,
+    ) -> Result<(Option<serde_json::Value>, Vec<String>), DisplayAnkiError> {
+        let field_mappings = {
+            let profile = self.options.read().get_current_profile()?;
+            let profile_guard = profile.read();
+            let anki_opts = profile_guard.anki_options();
+            let anki_fields = anki_opts
+                .anki_fields()
+                .as_ref()
+                .ok_or(DisplayAnkiError::AnkiFieldsUninitialized)?;
+            anki_fields.fields().clone()
+        };
+
+        let mut fields = serde_json::Map::new();
+        let mut audios: Vec<Media> = Vec::new();
+        let mut pictures: Vec<Media> = Vec::new();
+
+        for mapping in &field_mappings {
+            match mapping {
+                AnkiTermFieldType::Sentence(field_name) => {
+                    if let Some(s) = opts
+                        .sentence
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        fields.insert(field_name.clone(), serde_json::Value::String(s.to_string()));
+                    }
+                }
+                AnkiTermFieldType::SentenceAudio(field_name) => {
+                    let media_opt = if let Some(media) = &opts.sentence_audio_data {
+                        Some(attach_media_bytes(media, field_name)?)
+                    } else if let Some(path) = &opts.sentence_audio {
+                        Some(attach_media_file(path, field_name)?)
+                    } else {
+                        None
+                    };
+                    if let Some(mut media) = media_opt {
+                        media.data(None)?;
+                        audios.push(media);
+                        fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    }
+                }
+                AnkiTermFieldType::Image(field_name) => {
+                    let media_opt = if let Some(media) = &opts.image_data {
+                        Some(attach_media_bytes(media, field_name)?)
+                    } else if let Some(path) = &opts.image {
+                        Some(attach_media_file(path, field_name)?)
+                    } else {
+                        None
+                    };
+                    if let Some(mut media) = media_opt {
+                        media.data(None)?;
+                        pictures.push(media);
+                        fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut seen_tags = HashSet::new();
+        let clean_tags: Vec<String> = opts
+            .extra_tags
+            .iter()
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join("_"))
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.clone()))
+            .collect();
+
+        if fields.is_empty() && audios.is_empty() && pictures.is_empty() && clean_tags.is_empty() {
+            return Err(DisplayAnkiError::Custom(
+                "No matching sentence, audio, image fields, or tags to update.".to_string(),
+            ));
+        }
+
+        let note_payload = if !fields.is_empty() || !audios.is_empty() || !pictures.is_empty() {
+            let mut note_obj = serde_json::Map::new();
+            note_obj.insert("id".to_string(), serde_json::json!(note_id));
+            note_obj.insert("fields".to_string(), serde_json::Value::Object(fields));
+            if !audios.is_empty() {
+                note_obj.insert("audio".to_string(), serde_json::to_value(&audios).unwrap());
+            }
+            if !pictures.is_empty() {
+                note_obj.insert("picture".to_string(), serde_json::to_value(&pictures).unwrap());
+            }
+            Some(serde_json::json!({ "note": note_obj }))
+        } else {
+            None
+        };
+
+        Ok((note_payload, clean_tags))
+    }
+
+    /// Updates an existing Anki note's mapped sentence, sentence audio, image, and tags via
+    /// AnkiConnect (`updateNoteFields` and `addTags`).
+    pub fn update_note_media_and_sentence(
+        &self,
+        note_id: isize,
+        opts: &NoteUpdateOptions,
+    ) -> Result<(), DisplayAnkiError> {
+        let (note_payload, clean_tags) = self.build_update_note_payload(note_id, opts)?;
+        let client = self.client.read();
+        let notes = client.notes();
+
+        if let Some(params) = note_payload {
+            let payload = anki_direct::generic::GenericRequestBuilder::default()
+                .action("updateNoteFields".into())
+                .version(notes.version)
+                .params(Some(params))
+                .build()
+                .unwrap();
+            notes.post_generic_request::<serde_json::Value>(payload)?;
+        }
+
+        if !clean_tags.is_empty() {
+            let params = serde_json::json!({
+                "notes": [note_id],
+                "tags": clean_tags.join(" "),
+            });
+            let payload = anki_direct::generic::GenericRequestBuilder::default()
+                .action("addTags".into())
+                .version(notes.version)
+                .params(Some(params))
+                .build()
+                .unwrap();
+            notes.post_generic_request::<serde_json::Value>(payload)?;
+        }
+
+        Ok(())
+    }
+
+    /// Checks AnkiConnect in a single batched `findNotes` + `notesInfo` pass to determine
+    /// which of `terms` already exist in the active profile's mapped Term field.
+    ///
+    /// Returns a set containing both exact trimmed values and lowercased values for case-insensitive
+    /// matching across Japanese and European languages. Returns an empty set if Anki fields are
+    /// not yet configured.
+    pub fn find_existing_terms(&self, terms: &[String]) -> Result<HashSet<String>, DisplayAnkiError> {
+        let mut unique_terms: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for t in terms {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_terms.push(trimmed.to_string());
+            }
+        }
+        if unique_terms.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let (term_field_name, deck_name) = {
+            let profile = self.options.read().get_current_profile()?;
+            let profile_guard = profile.read();
+            let anki_opts = profile_guard.anki_options();
+            let Some(anki_fields) = anki_opts.anki_fields().as_ref() else {
+                return Ok(HashSet::new());
+            };
+            let term_field = anki_fields.fields().iter().find_map(|f| match f {
+                AnkiTermFieldType::Term(name) => Some(name.clone()),
+                _ => None,
+            });
+            let Some(field_name) = term_field else {
+                return Ok(HashSet::new());
+            };
+            let deck = self
+                .deck_names()
+                .get(*anki_fields.selected_deck())
+                .cloned();
+            (field_name, deck)
+        };
+
+        let escape_anki = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let clauses: Vec<String> = unique_terms
+            .iter()
+            .map(|t| format!("{}:\"{}\"", term_field_name, escape_anki(t)))
+            .collect();
+        let joined = format!("({})", clauses.join(" OR "));
+        let query = match deck_name {
+            Some(deck) if !deck.is_empty() => format!("deck:\"{}\" {}", escape_anki(&deck), joined),
+            _ => joined,
+        };
+
+        let client = self.client.read();
+        let note_ids = client.notes().find_notes(AnkiQuery::from(query.as_str()))?;
+        if note_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let mut existing = HashSet::new();
+        for chunk in note_ids.chunks(500) {
+            let infos = client.notes().get_notes_infos(chunk)?;
+            for info in infos {
+                if let Some(field) = info.fields.get(&term_field_name) {
+                    let cleaned = strip_html_tags(&field.value).trim().to_string();
+                    if !cleaned.is_empty() {
+                        existing.insert(cleaned.to_lowercase());
+                        existing.insert(cleaned);
+                    }
+                }
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Opens Anki's Card Browser filtered to notes matching `term` via AnkiConnect's `guiBrowse`.
+    pub fn gui_browse_term(&self, term: &str) -> Result<Vec<i64>, DisplayAnkiError> {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (term_field_name, deck_name) = {
+            let profile = self.options.read().get_current_profile()?;
+            let profile_guard = profile.read();
+            let anki_opts = profile_guard.anki_options();
+            let term_field = anki_opts.anki_fields().as_ref().and_then(|fields| {
+                fields.fields().iter().find_map(|f| match f {
+                    AnkiTermFieldType::Term(name) => Some(name.clone()),
+                    _ => None,
+                })
+            });
+            let deck = anki_opts
+                .anki_fields()
+                .as_ref()
+                .and_then(|fields| self.deck_names().get(*fields.selected_deck()).cloned());
+            (term_field, deck)
+        };
+
+        let escape_anki = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let term_clause = match term_field_name {
+            Some(field) if !field.is_empty() => format!("{}:\"{}\"", field, escape_anki(trimmed)),
+            _ => format!("\"{}\"", escape_anki(trimmed)),
+        };
+        let query = match deck_name {
+            Some(deck) if !deck.is_empty() => {
+                format!("deck:\"{}\" {}", escape_anki(&deck), term_clause)
+            }
+            _ => term_clause,
+        };
+
+        let payload = anki_direct::generic::GenericRequestBuilder::default()
+            .action("guiBrowse".into())
+            .version(6)
+            .params(Some(serde_json::json!({ "query": query })))
+            .build()
+            .map_err(|e| DisplayAnkiError::Custom(format!("Failed to build guiBrowse request: {e}")))?;
+
+        let note_ids: Vec<i64> = self.client.read().post_generic_request(payload)?;
+        Ok(note_ids)
+    }
+
+    /// Queries Anki for notes matching `query` and returns all non-empty values for `field_name`.
+    pub fn find_field_values(
+        &self,
+        query: &str,
+        field_name: &str,
+    ) -> Result<Vec<String>, DisplayAnkiError> {
+        let client = self.client.read();
+        let note_ids = client.notes().find_notes(AnkiQuery::from(query))?;
+        if note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = Vec::new();
+        for chunk in note_ids.chunks(500) {
+            let infos = client.notes().get_notes_infos(chunk)?;
+            for info in infos {
+                if let Some(field) = info.fields.get(field_name) {
+                    let trimmed = field.value.trim();
+                    if !trimmed.is_empty() {
+                        values.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    /// Queries Anki via `findCards` + `cardsInfo`, mapping each card's target `field_name`
+    /// (normalized lowercase, HTML stripped) to its aggregated [`LemmaKnowledge`].
+    pub fn fetch_knowledge_map(
+        &self,
+        query: &str,
+        field_name: &str,
+    ) -> Result<HashMap<String, LemmaKnowledge>, DisplayAnkiError> {
+        let client = self.client.read();
+        let card_ids = client.cards().find_cards(AnkiQuery::from(query))?;
+        if card_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut map: HashMap<String, LemmaKnowledge> = HashMap::new();
+        for chunk in card_ids.chunks(500) {
+            let cards = client.cards().cards_info(chunk)?;
+            for card in cards {
+                let Some(field) = card.fields.get(field_name) else {
+                    continue;
+                };
+                let cleaned = strip_html_tags(&field.value);
+                let lemma_lower = cleaned.trim().to_lowercase();
+                if lemma_lower.is_empty() {
+                    continue;
+                }
+
+                // Suspended unreviewed/learning cards should not count as known.
+                let state = if card.queue == -1 {
+                    if card.card_type == 2 && card.interval >= 21 {
+                        KnowledgeState::Mature
+                    } else {
+                        continue;
+                    }
+                } else if card.card_type == 2 && card.interval >= 21 {
+                    KnowledgeState::Mature
+                } else if card.card_type == 2 {
+                    KnowledgeState::Review
+                } else if card.card_type == 1 || card.card_type == 3 {
+                    KnowledgeState::Learning
+                } else {
+                    KnowledgeState::New
+                };
+
+                map.entry(lemma_lower)
+                    .and_modify(|existing| {
+                        if state > existing.state {
+                            existing.state = state;
+                        }
+                        existing.interval = existing.interval.max(card.interval);
+                        existing.reps = existing.reps.max(card.reps);
+                        existing.lapses = existing.lapses.max(card.lapses);
+                        existing.card_count += 1;
+                    })
+                    .or_insert(LemmaKnowledge {
+                        state,
+                        interval: card.interval,
+                        reps: card.reps,
+                        lapses: card.lapses,
+                        card_count: 1,
+                    });
+            }
+        }
+        Ok(map)
+    }
+
+    /// Serializes notes to a JSON file so they can be inspected, edited, or pushed later.
+    pub fn save_notes(path: impl AsRef<Path>, notes: &[Note]) -> Result<(), DisplayAnkiError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| DisplayAnkiError::Custom(format!("Failed to create parent dir: {e}")))?;
+            }
+        }
+        let file = std::fs::File::create(path)
+            .map_err(|e| DisplayAnkiError::Custom(format!("Failed to create {}: {e}", path.display())))?;
+        serde_json::to_writer_pretty(file, notes)
+            .map_err(|e| DisplayAnkiError::Custom(format!("Failed to serialize notes: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads previously saved notes from a JSON file.
+    pub fn load_notes(path: impl AsRef<Path>) -> Result<Vec<Note>, DisplayAnkiError> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path)
+            .map_err(|e| DisplayAnkiError::Custom(format!("Failed to open {}: {e}", path.display())))?;
+        let notes: Vec<Note> = serde_json::from_reader(file)
+            .map_err(|e| DisplayAnkiError::Custom(format!("Failed to parse notes JSON: {e}")))?;
+        Ok(notes)
+    }
+
+    /// Builds a [`Note`] in memory from a dictionary entry using the active profile's field mappings.
+    pub fn build_note(
         &self,
         entry: &TermDictionaryEntry,
-        sentence: Option<&str>,
+        opts: &NoteBuildOptions,
     ) -> Result<Note, DisplayAnkiError> {
-        // --- Phase 1: Configuration Extraction (Locking Scope) ---
-        // This is the ONLY part we are changing.
-        // We will extract all needed values into owned variables here.
-
-        // CHANGE 1: Define variables to hold the owned data we will extract.
-        let model_name: String;
-        let deck_name: String;
-        let tags: Vec<String>;
-        let field_mappings: Vec<AnkiTermFieldType>;
-
-        {
+        let (model_name, deck_name, base_tags, field_mappings) = {
             let profile = self.options.read().get_current_profile()?;
             let profile_guard = profile.read();
             let anki_opts = profile_guard.anki_options();
@@ -304,70 +958,172 @@ impl DisplayAnki {
                 .as_ref()
                 .ok_or(DisplayAnkiError::AnkiFieldsUninitialized)?;
 
-            tags = anki_opts.tags().clone();
-            field_mappings = anki_fields.fields().clone();
+            let tags = anki_opts.tags().clone();
+            let field_mappings = anki_fields.fields().clone();
 
             let (model_name_owned, deck_name_owned) = {
                 let global_opts = self.options.read();
                 let global_anki_opts = global_opts.anki().read();
 
-                let selected_model_idx = *anki_fields.selected_model();
-                let selected_deck_idx = *anki_fields.selected_deck();
-
-                let (model_ref, _) = global_anki_opts.get_selected_model(selected_model_idx)?;
-                let (deck_ref, _) = global_anki_opts.get_selected_deck(selected_deck_idx)?;
-
-                (model_ref.to_string(), deck_ref.to_string())
+                let model_name = match &opts.model_override {
+                    Some(m) => m.clone(),
+                    None => global_anki_opts
+                        .get_selected_model(*anki_fields.selected_model())?
+                        .0
+                        .to_string(),
+                };
+                let deck_name = match &opts.deck_override {
+                    Some(d) => d.clone(),
+                    None => global_anki_opts
+                        .get_selected_deck(*anki_fields.selected_deck())?
+                        .0
+                        .to_string(),
+                };
+                (model_name, deck_name)
             };
 
-            model_name = model_name_owned;
-            deck_name = deck_name_owned
-        }
+            (model_name_owned, deck_name_owned, tags, field_mappings)
+        };
 
         let mut note_builder = anki_direct::notes::NoteBuilder::default();
-
         note_builder.model_name(model_name).deck_name(deck_name);
 
+        let mut audios: Vec<Media> = Vec::new();
+        let mut pictures: Vec<Media> = Vec::new();
+
         for mapping in &field_mappings {
-            let headwords_iter = entry.headwords.iter();
             match mapping {
                 AnkiTermFieldType::Term(field_name) => {
-                    let value: String = headwords_iter
-                        .map(|hw| hw.term.clone())
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let value = format_headword_terms(entry);
                     note_builder.field(field_name, &value);
                 }
                 AnkiTermFieldType::Reading(field_name) => {
-                    let readings: String = headwords_iter
-                        .map(|hw| hw.reading.clone())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    note_builder.field(field_name, &readings);
+                    let value = format_headword_readings(entry);
+                    note_builder.field(field_name, &value);
                 }
                 AnkiTermFieldType::Definition(field_name) => {
-                    let value: String = entry
-                        .definitions
-                        .iter()
-                        .flat_map(|def| &def.entries)
-                        .map(|g| g.plain_text.clone())
-                        .collect::<Vec<_>>()
-                        .join("<br>");
+                    let value = match &opts.definition_override {
+                        Some(custom) => custom.clone(),
+                        None => self.format_entry_definitions(entry, opts.definition_format),
+                    };
                     note_builder.field(field_name, &value);
                 }
                 AnkiTermFieldType::Sentence(field_name) => {
-                    if let Some(s) = sentence {
+                    if let Some(s) = &opts.sentence {
                         note_builder.field(field_name, s);
                     }
                 }
-                _ => {}
+                AnkiTermFieldType::Frequency(field_name) => {
+                    let value = format_frequencies(entry, opts.definition_format);
+                    if !value.is_empty() {
+                        note_builder.field(field_name, &value);
+                    }
+                }
+                AnkiTermFieldType::TermAudio(field_name) => {
+                    if let Some(path) = &opts.term_audio {
+                        audios.push(attach_media_file(path, field_name)?);
+                    }
+                }
+                AnkiTermFieldType::SentenceAudio(field_name) => {
+                    if let Some(media) = &opts.sentence_audio_data {
+                        audios.push(attach_media_bytes(media, field_name)?);
+                    } else if let Some(path) = &opts.sentence_audio {
+                        audios.push(attach_media_file(path, field_name)?);
+                    }
+                }
+                AnkiTermFieldType::Image(field_name) => {
+                    if let Some(media) = &opts.image_data {
+                        pictures.push(attach_media_bytes(media, field_name)?);
+                    } else if let Some(path) = &opts.image {
+                        pictures.push(attach_media_file(path, field_name)?);
+                    }
+                }
             }
         }
 
-        note_builder.tags(tags);
+        if !audios.is_empty() {
+            note_builder.audios(audios);
+        }
+        if !pictures.is_empty() {
+            note_builder.pictures(pictures);
+        }
 
-        let note = note_builder.build(Some(self.client.read_arc().reqwest_client()))?;
+        let mut seen_tags = HashSet::new();
+        let merged_tags: Vec<String> = base_tags
+            .into_iter()
+            .chain(opts.extra_tags.iter().cloned())
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.clone()))
+            .collect();
+        note_builder.tags(merged_tags);
+
+        let mut note = note_builder.build(None)?;
+        if opts.allow_duplicates {
+            note.set_allow_duplicate(true);
+        }
         Ok(note)
+    }
+
+    pub fn build_note_from_entry(
+        &self,
+        entry: &TermDictionaryEntry,
+        sentence: Option<&str>,
+    ) -> Result<Note, DisplayAnkiError> {
+        let opts = NoteBuildOptions {
+            sentence: sentence.map(ToOwned::to_owned),
+            ..Default::default()
+        };
+        self.build_note(entry, &opts)
+    }
+
+    /// Configures note creation options by human-readable model, deck, and field names.
+    ///
+    /// When `sync` is `true` (or cached Anki maps are empty), refreshes model/deck maps from AnkiConnect first.
+    pub fn configure_note_creation_by_names(
+        &self,
+        model_name: &str,
+        deck_name: &str,
+        field_mappings: &[AnkiTermFieldType],
+        sync: bool,
+    ) -> Result<(), DisplayAnkiError> {
+        let needs_sync = sync || {
+            let opts = self.options.read();
+            let anki = opts.anki().read();
+            anki.note_models_map().is_empty() || anki.decks_map().is_empty()
+        };
+        if needs_sync {
+            self.update_all_anki_maps()?;
+        }
+
+        let (model_idx, model_details, deck_idx) = {
+            let global_opts_guard = self.options.read();
+            let global_anki_opts = global_opts_guard.anki().read();
+
+            let (model_idx, _, details) = global_anki_opts
+                .find_model_by_name(model_name)
+                .map_err(|_| DisplayAnkiError::ModelNotFound(model_name.to_string()))?;
+
+            let (deck_idx, _, _) = global_anki_opts
+                .find_deck_by_name(deck_name)
+                .map_err(|_| DisplayAnkiError::DeckNotFound(deck_name.to_string()))?;
+
+            (model_idx, details.clone(), deck_idx)
+        };
+
+        AnkiTermFieldType::validate_for_model(field_mappings, &model_details)?;
+
+        let mut new_anki_fields_config = AnkiFields::default();
+        new_anki_fields_config
+            .set_fields(field_mappings.to_vec())
+            .set_selected_model(model_idx)
+            .set_selected_deck(deck_idx);
+
+        let profile_ptr = self.options.read().get_current_profile()?;
+        let mut profile_guard = profile_ptr.write();
+        profile_guard
+            .anki_options_mut()
+            .set_anki_fields(Some(new_anki_fields_config));
+
+        Ok(())
     }
 
     /// Configures note creation options for the current profile in one go.
@@ -390,7 +1146,7 @@ impl DisplayAnki {
     /// Returns an error if the model or deck names are not found, if a field index
     /// is out of bounds for the given model, or if there's an issue accessing the profile.
     pub fn configure_note_creation(
-        &mut self,
+        &self,
         model_name: &str,
         deck_name: &str,
         field_mappings: &[FieldIndex],
@@ -512,7 +1268,7 @@ impl DisplayAnki {
     /// - Field 2: Definition
     ///   It is the easiest way to get started if the user has a basic note type.
     pub fn configure_note_creation_with_first_available_defaults(
-        &mut self,
+        &self,
     ) -> Result<(), DisplayAnkiError> {
         // A common, sensible default mapping.
         let default_mappings = [
@@ -614,6 +1370,142 @@ impl DisplayAnki {
     }
 }
 
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn format_headword_terms(entry: &TermDictionaryEntry) -> String {
+    let mut seen = HashSet::new();
+    entry
+        .headwords
+        .iter()
+        .map(|hw| hw.term.as_str())
+        .filter(|term| !term.is_empty() && seen.insert(*term))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_headword_readings(entry: &TermDictionaryEntry) -> String {
+    let mut seen = HashSet::new();
+    entry
+        .headwords
+        .iter()
+        .map(|hw| hw.reading.as_str())
+        .filter(|reading| !reading.is_empty() && seen.insert(*reading))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Formats all definitions of a [`TermDictionaryEntry`] as HTML or plain text.
+pub fn format_definitions(entry: &TermDictionaryEntry, format: DefinitionFormat) -> String {
+    format_definitions_with_styles(entry, format, &HashMap::new())
+}
+
+/// Formats all definitions of a [`TermDictionaryEntry`] as Yomitan-wrapped HTML (with scoped
+/// per-dictionary `<style>` tags from `styles_by_dict`) or as plain text.
+pub fn format_definitions_with_styles(
+    entry: &TermDictionaryEntry,
+    format: DefinitionFormat,
+    styles_by_dict: &HashMap<String, String>,
+) -> String {
+    match format {
+        DefinitionFormat::Html => format_glossary_html_with_styles(entry, styles_by_dict),
+        DefinitionFormat::PlainText => entry
+            .definitions
+            .iter()
+            .flat_map(|def| def.plain_text_entries())
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// Formats all frequency entries of a [`TermDictionaryEntry`] as HTML or plain text.
+pub fn format_frequencies(entry: &TermDictionaryEntry, format: DefinitionFormat) -> String {
+    let mut seen = HashSet::new();
+    let mut items: Vec<(String, String)> = Vec::new();
+    for freq in &entry.frequencies {
+        let dict_name = if !freq.dictionary_alias.is_empty() {
+            freq.dictionary_alias.as_str()
+        } else {
+            freq.dictionary.as_str()
+        };
+        let value = freq
+            .display_value
+            .clone()
+            .unwrap_or_else(|| freq.frequency.to_string());
+        let key = (dict_name.to_string(), value);
+        if seen.insert(key.clone()) {
+            items.push(key);
+        }
+    }
+    if items.is_empty() {
+        return String::new();
+    }
+    match format {
+        DefinitionFormat::Html => {
+            let list_items: String = items
+                .into_iter()
+                .map(|(dict, val)| format!("<li>{dict}: {val}</li>"))
+                .collect();
+            format!("<ul style=\"text-align: left;\">{list_items}</ul>")
+        }
+        DefinitionFormat::PlainText => items
+            .into_iter()
+            .map(|(dict, val)| format!("{dict}: {val}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn attach_media_file(path: &Path, field_name: &str) -> Result<Media, DisplayAnkiError> {
+    let source = MediaSource::from_path(path)
+        .map_err(|e| DisplayAnkiError::Custom(format!("Invalid media path: {e}")))?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DisplayAnkiError::Custom(format!("Invalid media filename: {}", path.display())))?
+        .to_string();
+    let media = MediaBuilder::default()
+        .filename(filename)
+        .path(source)
+        .fields(vec![field_name.to_string()])
+        .build()
+        .map_err(|e| DisplayAnkiError::Custom(format!("Failed to build media: {e}")))?;
+    Ok(media)
+}
+
+fn attach_media_bytes(media: &InMemoryMedia, field_name: &str) -> Result<Media, DisplayAnkiError> {
+    if media.filename.trim().is_empty() {
+        return Err(DisplayAnkiError::Custom(
+            "Invalid in-memory media filename: filename is empty".to_string(),
+        ));
+    }
+    if media.data.is_empty() {
+        return Err(DisplayAnkiError::Custom(format!(
+            "Invalid in-memory media '{}': data is empty",
+            media.filename
+        )));
+    }
+    MediaBuilder::default()
+        .filename(media.filename.clone())
+        .path(MediaSource::Data(media.data.clone()))
+        .fields(vec![field_name.to_string()])
+        .build()
+        .map_err(|e| DisplayAnkiError::Custom(format!("Failed to build media: {e}")))
+}
+
 #[cfg(test)]
 #[cfg(feature = "anki")]
 mod displayanki {
@@ -665,6 +1557,511 @@ mod displayanki {
         let anki = opts.anki().read();
         let map = anki.note_models_map();
         dbg!(map);
+    }
+
+    #[test]
+    fn test_build_note_html_plain_media_and_persistence() {
+        use super::*;
+        use crate::models::dictionary::{
+            TermDefinition, TermDictionaryEntry, TermFrequency, TermHeadword,
+        };
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use indexmap::IndexMap;
+        use yomichan_importer::dictionary_database::TermSourceMatchSource;
+        use yomichan_importer::structured_content::TermGlossaryContentGroup;
+
+        let base = std::env::temp_dir().join(format!("yomichan_anki_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("anki_test.ycd");
+        let audio_path = base.join("clip.mp3");
+        let img_path = base.join("frame.jpg");
+        let notes_json_path = base.join("notes.json");
+        std::fs::write(&audio_path, b"FAKE_MP3_BYTES").unwrap();
+        std::fs::write(&img_path, b"FAKE_JPG_BYTES").unwrap();
+
+        {
+            let ycd = Yomichan::new(&db_path).unwrap();
+            {
+                let opts_ptr = ycd.options();
+                let opts = opts_ptr.read();
+                let mut global_anki = opts.anki().write();
+                let mut models = IndexMap::new();
+                models.insert(
+                    "aramrw".to_string(),
+                    FullModelDetails {
+                        name: "aramrw".to_string(),
+                        fields: vec![
+                            "wordDictionaryForm".to_string(),
+                            "sentence".to_string(),
+                            "definition".to_string(),
+                            "wordAudio".to_string(),
+                            "picture".to_string(),
+                            "frequency".to_string(),
+                        ],
+                        templates: ModelTemplates {
+                            inner: IndexMap::new(),
+                        },
+                        styling: ModelStyling {
+                            css: String::new(),
+                            is_cloze: false,
+                        },
+                    },
+                );
+                *global_anki.note_models_map_mut() = models.into();
+                let mut decks = IndexMap::new();
+                decks.insert("deutch".to_string(), None);
+                *global_anki.decks_map_mut() = decks.into();
+            }
+
+            ycd.anki()
+                .configure_note_creation_by_names(
+                    "aramrw",
+                    "deutch",
+                    &[
+                        AnkiTermFieldType::Term("wordDictionaryForm".to_string()),
+                        AnkiTermFieldType::Sentence("sentence".to_string()),
+                        AnkiTermFieldType::Definition("definition".to_string()),
+                        AnkiTermFieldType::TermAudio("wordAudio".to_string()),
+                        AnkiTermFieldType::Image("picture".to_string()),
+                        AnkiTermFieldType::Frequency("frequency".to_string()),
+                    ],
+                    false,
+                )
+                .unwrap();
+            ycd.anki().set_tags(vec!["yomichan".to_string()]).unwrap();
+            ycd.save_settings().unwrap();
+        }
+
+        // Reopen from disk to verify settings + Anki mapping persistence
+        let ycd = Yomichan::new(&db_path).unwrap();
+        let entry = TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: vec![],
+            inflection_rule_chain_candidates: vec![],
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: "wty-de-en".to_string(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: false,
+            max_original_text_length: 8,
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: "aufspüren".to_string(),
+                reading: String::new(),
+                sources: vec![],
+                tags: vec![],
+                word_classes: vec!["verb".to_string()],
+            }],
+            definitions: vec![TermDefinition {
+                id: "d1".to_string(),
+                index: 0,
+                headword_indices: vec![0],
+                dictionary: "wty-de-en".to_string(),
+                dictionary_index: 0,
+                dictionary_alias: "wty-de-en".to_string(),
+                score: 0,
+                frequency_order: 0,
+                sequences: vec![],
+                is_primary: true,
+                tags: vec![],
+                entries: vec![TermGlossaryContentGroup {
+                    html: "<ol><li>to track down, trace</li></ol>".into(),
+                }],
+            }],
+            pronunciations: vec![],
+            frequencies: vec![TermFrequency {
+                index: 0,
+                headword_index: 0,
+                dictionary: "yzk-freq-de-v3".to_string(),
+                dictionary_index: 1,
+                dictionary_alias: "yzk-freq-de-v3".to_string(),
+                has_reading: false,
+                frequency: 4200,
+                display_value: Some("4200".to_string()),
+                display_value_parsed: true,
+            }],
+        };
+
+        let html_note = ycd
+            .anki()
+            .build_note(
+                &entry,
+                &NoteBuildOptions {
+                    sentence: Some("Ich konnte ihn nicht <span class=\"highlight\">aufspüren</span>.".to_string()),
+                    definition_format: DefinitionFormat::Html,
+                    term_audio: Some(audio_path.clone()),
+                    image: Some(img_path.clone()),
+                    extra_tags: vec!["sao".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let html_json = serde_json::to_value(&html_note).unwrap();
+        assert_eq!(html_json["deckName"], "deutch");
+        assert_eq!(html_json["modelName"], "aramrw");
+        assert_eq!(html_json["fields"]["wordDictionaryForm"], "aufspüren");
+        assert_eq!(
+            html_json["fields"]["definition"],
+            "<div style=\"text-align: left;\" class=\"yomitan-glossary\"><div data-dictionary=\"wty-de-en\"><span><ol><li>to track down, trace</li></ol></span></div></div>"
+        );
+        assert_eq!(
+            html_json["fields"]["frequency"],
+            "<ul style=\"text-align: left;\"><li>yzk-freq-de-v3: 4200</li></ul>"
+        );
+        assert!(html_json["audio"][0].get("path").is_none());
+        assert!(html_json["audio"][0].get("url").is_none());
+        assert!(html_json["audio"][0]["data"].as_str().is_some());
+        assert!(html_json["picture"][0].get("path").is_none());
+        assert!(html_json["picture"][0]["data"].as_str().is_some());
+
+        let plain_note = ycd
+            .anki()
+            .build_note(
+                &entry,
+                &NoteBuildOptions {
+                    sentence: Some("Ich konnte ihn nicht aufspüren.".to_string()),
+                    definition_format: DefinitionFormat::PlainText,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let plain_json = serde_json::to_value(&plain_note).unwrap();
+        assert_eq!(plain_json["fields"]["definition"], "- to track down, trace");
+        assert_eq!(plain_json["fields"]["frequency"], "yzk-freq-de-v3: 4200");
+
+        DisplayAnki::save_notes(&notes_json_path, &[html_note, plain_note]).unwrap();
+        let loaded = DisplayAnki::load_notes(&notes_json_path).unwrap();
+        assert_eq!(loaded.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn updated_anki_maps_preserve_each_profiles_deck_and_model_when_reordered() {
+        use crate::anki::core::apply_updated_anki_maps;
+        use crate::settings::core::AnkiFields;
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use indexmap::IndexMap;
+
+        let make_model = |name: &str, field: &str| FullModelDetails {
+            name: name.to_string(),
+            fields: vec![field.to_string()],
+            templates: ModelTemplates {
+                inner: IndexMap::new(),
+            },
+            styling: ModelStyling {
+                css: String::new(),
+                is_cloze: false,
+            },
+        };
+
+        let mut opts = YomichanOptions::new();
+
+        let mut initial_decks = IndexMap::new();
+        initial_decks.insert("GermanDeck".to_string(), None);
+        initial_decks.insert("SpanishDeck".to_string(), None);
+
+        let mut initial_models = IndexMap::new();
+        initial_models.insert(
+            "GermanNote".to_string(),
+            make_model("GermanNote", "Word"),
+        );
+        initial_models.insert(
+            "SpanishNote".to_string(),
+            make_model("SpanishNote", "Palabra"),
+        );
+
+        apply_updated_anki_maps(&mut opts, initial_models.into(), initial_decks.into());
+
+        // Select deck 0 / model 0 in Default, then create an independent Spanish profile
+        {
+            let def_pf = opts.get_current_profile().unwrap();
+            let mut def = def_pf.write();
+            let mut fields = AnkiFields::default();
+            fields.set_selected_deck(0);
+            fields.set_selected_model(0);
+            def.anki_options_mut().set_anki_fields(Some(fields));
+        }
+
+        opts.create_new_profile("Spanish").unwrap();
+        {
+            let es_pf = opts.find_profile_by_name("Spanish").unwrap();
+            let mut es = es_pf.write();
+            let mut fields = AnkiFields::default();
+            fields.set_selected_deck(1);
+            fields.set_selected_model(1);
+            es.anki_options_mut().set_anki_fields(Some(fields));
+        }
+
+        // Verify Default was NOT mutated by Spanish!
+        assert_eq!(
+            *opts
+                .find_profile_by_name("Default")
+                .unwrap()
+                .read()
+                .anki_options()
+                .anki_fields()
+                .as_ref()
+                .unwrap()
+                .selected_deck(),
+            0
+        );
+
+        // Now refresh Anki maps with reversed order + an extra deck at the front
+        let mut reordered_decks = IndexMap::new();
+        reordered_decks.insert("AlphaDeck".to_string(), None);
+        reordered_decks.insert("SpanishDeck".to_string(), None);
+        reordered_decks.insert("GermanDeck".to_string(), None);
+
+        let mut reordered_models = IndexMap::new();
+        reordered_models.insert(
+            "SpanishNote".to_string(),
+            make_model("SpanishNote", "Palabra"),
+        );
+        reordered_models.insert(
+            "GermanNote".to_string(),
+            make_model("GermanNote", "Word"),
+        );
+
+        apply_updated_anki_maps(&mut opts, reordered_models.into(), reordered_decks.into());
+
+        let def_pf = opts.find_profile_by_name("Default").unwrap();
+        let def_guard = def_pf.read();
+        let def_fields = def_guard.anki_options().anki_fields().as_ref().unwrap();
+        assert_eq!(*def_fields.selected_deck(), 2); // GermanDeck moved 0 -> 2
+        assert_eq!(*def_fields.selected_model(), 1); // GermanNote moved 0 -> 1
+
+        let es_pf = opts.find_profile_by_name("Spanish").unwrap();
+        let es_guard = es_pf.read();
+        let es_fields = es_guard.anki_options().anki_fields().as_ref().unwrap();
+        assert_eq!(*es_fields.selected_deck(), 1); // SpanishDeck stayed at 1
+        assert_eq!(*es_fields.selected_model(), 0); // SpanishNote moved 1 -> 0
+    }
+
+    #[test]
+    fn build_note_attaches_in_memory_media_without_disk_reads() {
+        use super::*;
+        use crate::models::dictionary::{TermDictionaryEntry, TermHeadword};
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use indexmap::IndexMap;
+        use yomichan_importer::dictionary_database::TermSourceMatchSource;
+
+        let base = std::env::temp_dir().join(format!("yomichan_anki_mem_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("anki_mem_test.ycd");
+        let ycd = Yomichan::new(&db_path).unwrap();
+
+        {
+            let opts_ptr = ycd.options();
+            let opts = opts_ptr.read();
+            let mut global_anki = opts.anki().write();
+            let mut models = IndexMap::new();
+            models.insert(
+                "mem_model".to_string(),
+                FullModelDetails {
+                    name: "mem_model".to_string(),
+                    fields: vec![
+                        "Word".to_string(),
+                        "SentenceAudio".to_string(),
+                        "Picture".to_string(),
+                    ],
+                    templates: ModelTemplates {
+                        inner: IndexMap::new(),
+                    },
+                    styling: ModelStyling {
+                        css: String::new(),
+                        is_cloze: false,
+                    },
+                },
+            );
+            *global_anki.note_models_map_mut() = models.into();
+            let mut decks = IndexMap::new();
+            decks.insert("Default".to_string(), None);
+            *global_anki.decks_map_mut() = decks.into();
+        }
+
+        ycd.anki()
+            .configure_note_creation_by_names(
+                "mem_model",
+                "Default",
+                &[
+                    AnkiTermFieldType::Term("Word".to_string()),
+                    AnkiTermFieldType::SentenceAudio("SentenceAudio".to_string()),
+                    AnkiTermFieldType::Image("Picture".to_string()),
+                ],
+                false,
+            )
+            .unwrap();
+
+        let entry = TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: vec![],
+            inflection_rule_chain_candidates: vec![],
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: String::new(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: false,
+            max_original_text_length: 8,
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: "paradero".to_string(),
+                reading: String::new(),
+                sources: vec![],
+                tags: vec![],
+                word_classes: vec![],
+            }],
+            definitions: vec![],
+            pronunciations: vec![],
+            frequencies: vec![],
+        };
+
+        let audio_bytes = b"INMEM_MP3_DATA".to_vec();
+        let image_bytes = b"INMEM_WEBP_DATA".to_vec();
+
+        let note = ycd
+            .anki()
+            .build_note(
+                &entry,
+                &NoteBuildOptions {
+                    sentence_audio: Some(base.join("missing.mp3")),
+                    image: Some(base.join("missing.webp")),
+                    sentence_audio_data: Some(InMemoryMedia {
+                        filename: "clip_123.mp3".to_string(),
+                        data: audio_bytes.clone(),
+                    }),
+                    image_data: Some(InMemoryMedia {
+                        filename: "clip_123.webp".to_string(),
+                        data: image_bytes.clone(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let note_json = serde_json::to_value(&note).unwrap();
+        assert_eq!(note_json["audio"][0]["filename"], "clip_123.mp3");
+        assert!(note_json["audio"][0].get("path").is_none());
+        assert!(note_json["audio"][0].get("url").is_none());
+        assert_eq!(
+            note_json["audio"][0]["data"].as_str(),
+            Some("SU5NRU1fTVAzX0RBVEE=")
+        );
+        assert_eq!(note_json["picture"][0]["filename"], "clip_123.webp");
+        assert!(note_json["picture"][0].get("path").is_none());
+        assert!(note_json["picture"][0].get("url").is_none());
+        assert_eq!(
+            note_json["picture"][0]["data"].as_str(),
+            Some("SU5NRU1fV0VCUF9EQVRB")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_update_note_payload_serializes_fields_base64_media_and_tags() {
+        use super::*;
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use indexmap::IndexMap;
+
+        let base = std::env::temp_dir().join(format!("yomichan_anki_upd_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("anki_upd_test.ycd");
+        let ycd = Yomichan::new(&db_path).unwrap();
+
+        {
+            let opts_ptr = ycd.options();
+            let opts = opts_ptr.read();
+            let mut global_anki = opts.anki().write();
+            let mut models = IndexMap::new();
+            models.insert(
+                "upd_model".to_string(),
+                FullModelDetails {
+                    name: "upd_model".to_string(),
+                    fields: vec![
+                        "Word".to_string(),
+                        "Sentence".to_string(),
+                        "SentenceAudio".to_string(),
+                        "Picture".to_string(),
+                    ],
+                    templates: ModelTemplates {
+                        inner: IndexMap::new(),
+                    },
+                    styling: ModelStyling {
+                        css: String::new(),
+                        is_cloze: false,
+                    },
+                },
+            );
+            *global_anki.note_models_map_mut() = models.into();
+            let mut decks = IndexMap::new();
+            decks.insert("Default".to_string(), None);
+            *global_anki.decks_map_mut() = decks.into();
+        }
+
+        ycd.anki()
+            .configure_note_creation_by_names(
+                "upd_model",
+                "Default",
+                &[
+                    AnkiTermFieldType::Term("Word".to_string()),
+                    AnkiTermFieldType::Sentence("Sentence".to_string()),
+                    AnkiTermFieldType::SentenceAudio("SentenceAudio".to_string()),
+                    AnkiTermFieldType::Image("Picture".to_string()),
+                ],
+                false,
+            )
+            .unwrap();
+
+        let audio_file = base.join("clip_upd.mp3");
+        std::fs::write(&audio_file, b"INMEM_MP3_DATA").unwrap();
+
+        let (note_payload, clean_tags) = ycd
+            .anki()
+            .build_update_note_payload(
+                1700000000123,
+                &NoteUpdateOptions {
+                    sentence: Some("  Nueva frase  ".to_string()),
+                    sentence_audio: Some(audio_file),
+                    image_data: Some(InMemoryMedia {
+                        filename: "clip_upd.webp".to_string(),
+                        data: b"INMEM_WEBP_DATA".to_vec(),
+                    }),
+                    extra_tags: vec![
+                        "mpv".to_string(),
+                        "show ep 1".to_string(),
+                        "mpv".to_string(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let payload = note_payload.expect("expected updateNoteFields payload");
+        assert_eq!(payload["note"]["id"], 1700000000123_i64);
+        assert_eq!(payload["note"]["fields"]["Sentence"], "Nueva frase");
+        assert_eq!(payload["note"]["fields"]["SentenceAudio"], "");
+        assert_eq!(payload["note"]["fields"]["Picture"], "");
+        assert_eq!(payload["note"]["audio"][0]["filename"], "clip_upd.mp3");
+        assert!(payload["note"]["audio"][0].get("path").is_none());
+        assert_eq!(
+            payload["note"]["audio"][0]["data"].as_str(),
+            Some("SU5NRU1fTVAzX0RBVEE=")
+        );
+        assert_eq!(payload["note"]["picture"][0]["filename"], "clip_upd.webp");
+        assert!(payload["note"]["picture"][0].get("path").is_none());
+        assert_eq!(
+            payload["note"]["picture"][0]["data"].as_str(),
+            Some("SU5NRU1fV0VCUF9EQVRB")
+        );
+        assert_eq!(clean_tags, vec!["mpv", "show_ep_1"]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // #[ignore]
@@ -733,143 +2130,178 @@ mod displayanki {
     //     display_anki..notes().gui_edit(id[0]).unwrap();
     // }
 
-    #[ignore]
+    // #[ignore]
+    // #[test]
+    // fn auto_note() {
+    //     let ycd = &YCD;
+    //     ycd.set_language("ja").unwrap();
+    //
+    //     ycd.anki()
+    //         .configure_note_creation_with_first_available(&[
+    //             FieldIndex::Term(0),
+    //             FieldIndex::Sentence(1),
+    //             FieldIndex::Definition(3),
+    //             FieldIndex::Reading(2),
+    //         ])
+    //         .unwrap();
+    //
+    //     // The rest of the test logic remains the same.
+    //     let sentence = "日本語が好きです";
+    //     let res = ycd.search(sentence).unwrap();
+    //     let mut notes = vec![];
+    //     let display_anki = ycd.anki();
+    //     for item in res {
+    //         let entry: Arc<crate::TermSearchResults> = item.results.unwrap();
+    //         let first = &entry.dictionary_entries[0];
+    //         let note = display_anki
+    //             .build_note_from_entry(first, Some(sentence))
+    //             .unwrap();
+    //         notes.push(note);
+    //     }
+    //     dbg!(&notes);
+    //     let id = display_anki
+    //         .client()
+    //         .read_arc()
+    //         .notes()
+    //         .add_notes(&[notes[0].clone()])
+    //         .unwrap();
+    //     display_anki
+    //         .client()
+    //         .read_arc()
+    //         .notes()
+    //         .gui_edit(id[0])
+    //         .unwrap();
+    // }
+
+    // #[ignore]
+    // #[test]
+    // fn build_note_auto_config() {
+    //     let ycd = &YCD;
+    //     ycd.set_language("ja").unwrap();
+    //
+    //     let display_anki = ycd.anki();
+    //     display_anki.configure_note_creation_auto().unwrap();
+    //
+    //     // The rest of the test logic is identical.
+    //     let sentence = format!(
+    //         "日本語が好きです - {}",
+    //         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    //     );
+    //     let res = ycd.search(sentence.as_str()).unwrap();
+    //     let display_anki = ycd.anki();
+    //     let entry: Arc<crate::TermSearchResults> = res.into_iter().next().unwrap().results.unwrap();
+    //     let first = &entry.dictionary_entries[0];
+    //     let note = display_anki
+    //         .build_note_from_entry(first, Some(sentence.as_str()))
+    //         .unwrap();
+    //     dbg!(&note);
+    //     let id = display_anki
+    //         .client()
+    //         .read_arc()
+    //         .notes()
+    //         .add_notes(&[note])
+    //         .unwrap();
+    //
+    //     display_anki
+    //         .client()
+    //         .read_arc()
+    //         .notes()
+    //         .gui_edit(id[0])
+    //         .unwrap();
+    //
+    //     // Use scopeguard to ensure the note is deleted after the test, even if it panics.
+    //     let client = display_anki.client().clone();
+    //     scopeguard::defer! {
+    //         client.read_arc().notes().delete_notes_by_ids(&id).unwrap();
+    //     }
+    // }
+
+    // #[ignore]
+    // #[test]
+    // fn streamlined_anki_api_test() {
+    //     let ycd = &YCD;
+    //     ycd.set_language("es").unwrap();
+    //
+    //     // 1. Sync Anki data (One-time hydration)
+    //     ycd.anki().update_all_anki_maps().unwrap();
+    //
+    //     // 2. Discover (Populate GUI dropdowns)
+    //     let decks = ycd.anki().deck_names();
+    //     let models = ycd.anki().model_names();
+    //
+    //     println!("Available Decks: {:?}", decks);
+    //     println!("Available Models: {:?}", models);
+    //
+    //     if models.is_empty() {
+    //         return; // Skip if no models available in local Anki
+    //     }
+    //
+    //     // 3. Configure (The "Hooking Up" part via indices)
+    //     // Let's assume the user selects index 0 for both
+    //     ycd.anki().select_deck(0).unwrap();
+    //     ycd.anki().select_model(0).unwrap();
+    //
+    //     // Map fields by index (GUI friendly)
+    //     ycd.anki()
+    //         .set_field_mappings(&[
+    //             FieldIndex::Term(0),
+    //             FieldIndex::Reading(2),
+    //             FieldIndex::Definition(3),
+    //         ])
+    //         .unwrap();
+    //
+    //     // 4. Action (The "Star" button)
+    //     let sentence = "espanol es muy bueno";
+    //     let res = ycd.search(sentence).unwrap();
+    //     let first_segment = res.into_iter().find(|s| s.results.is_some()).unwrap();
+    //     let results = first_segment.results.unwrap();
+    //     let first_entry = &results.dictionary_entries[0];
+    //
+    //     // This one call builds and adds the note
+    //     let note_ids = ycd.anki().add_entry(first_entry, Some(sentence)).unwrap();
+    //     println!("Added note IDs: {:?}", note_ids);
+    //
+    //     // 5. Cleanup
+    //     let client = ycd.anki().client().clone();
+    //     client
+    //         .read_arc()
+    //         .notes()
+    //         .delete_notes_by_ids(&note_ids)
+    //         .unwrap();
+    // }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoteModTimeEntry, pick_latest_modified_note_id};
+
     #[test]
-    fn auto_note() {
-        let ycd = &YCD;
-        ycd.set_language("ja").unwrap();
+    fn pick_latest_modified_note_id_prefers_most_recently_modified() {
+        let entries = vec![
+            NoteModTimeEntry {
+                note_id: 200,
+                mod_time: 1_000,
+            },
+            NoteModTimeEntry {
+                note_id: 100,
+                mod_time: 1_500,
+            },
+        ];
+        assert_eq!(pick_latest_modified_note_id(&entries, &[100, 200]), Some(100));
 
-        ycd.anki()
-            .configure_note_creation_with_first_available(&[
-                FieldIndex::Term(0),
-                FieldIndex::Sentence(1),
-                FieldIndex::Definition(3),
-                FieldIndex::Reading(2),
-            ])
-            .unwrap();
+        let tied = vec![
+            NoteModTimeEntry {
+                note_id: 150,
+                mod_time: 2_000,
+            },
+            NoteModTimeEntry {
+                note_id: 250,
+                mod_time: 2_000,
+            },
+        ];
+        assert_eq!(pick_latest_modified_note_id(&tied, &[150, 250]), Some(250));
 
-        // The rest of the test logic remains the same.
-        let sentence = "日本語が好きです";
-        let res = ycd.search(sentence).unwrap();
-        let mut notes = vec![];
-        let display_anki = ycd.anki();
-        for item in res {
-            let entry: Arc<crate::TermSearchResults> = item.results.unwrap();
-            let first = &entry.dictionary_entries[0];
-            let note = display_anki
-                .build_note_from_entry(first, Some(sentence))
-                .unwrap();
-            notes.push(note);
-        }
-        dbg!(&notes);
-        let id = display_anki
-            .client()
-            .read_arc()
-            .notes()
-            .add_notes(&[notes[0].clone()])
-            .unwrap();
-        display_anki
-            .client()
-            .read_arc()
-            .notes()
-            .gui_edit(id[0])
-            .unwrap();
-    }
-
-    #[ignore]
-    #[test]
-    fn build_note_auto_config() {
-        let ycd = &YCD;
-        ycd.set_language("ja").unwrap();
-
-        let display_anki = ycd.anki();
-        display_anki.configure_note_creation_auto().unwrap();
-
-        // The rest of the test logic is identical.
-        let sentence = format!(
-            "日本語が好きです - {}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        );
-        let res = ycd.search(sentence.as_str()).unwrap();
-        let display_anki = ycd.anki();
-        let entry: Arc<crate::TermSearchResults> = res.into_iter().next().unwrap().results.unwrap();
-        let first = &entry.dictionary_entries[0];
-        let note = display_anki
-            .build_note_from_entry(first, Some(sentence.as_str()))
-            .unwrap();
-        dbg!(&note);
-        let id = display_anki
-            .client()
-            .read_arc()
-            .notes()
-            .add_notes(&[note])
-            .unwrap();
-
-        display_anki
-            .client()
-            .read_arc()
-            .notes()
-            .gui_edit(id[0])
-            .unwrap();
-
-        // Use scopeguard to ensure the note is deleted after the test, even if it panics.
-        let client = display_anki.client().clone();
-        scopeguard::defer! {
-            client.read_arc().notes().delete_notes_by_ids(&id).unwrap();
-        }
-    }
-
-    #[ignore]
-    #[test]
-    fn streamlined_anki_api_test() {
-        let ycd = &YCD;
-        ycd.set_language("es").unwrap();
-
-        // 1. Sync Anki data (One-time hydration)
-        ycd.anki().update_all_anki_maps().unwrap();
-
-        // 2. Discover (Populate GUI dropdowns)
-        let decks = ycd.anki().deck_names();
-        let models = ycd.anki().model_names();
-
-        println!("Available Decks: {:?}", decks);
-        println!("Available Models: {:?}", models);
-
-        if models.is_empty() {
-            return; // Skip if no models available in local Anki
-        }
-
-        // 3. Configure (The "Hooking Up" part via indices)
-        // Let's assume the user selects index 0 for both
-        ycd.anki().select_deck(0).unwrap();
-        ycd.anki().select_model(0).unwrap();
-
-        // Map fields by index (GUI friendly)
-        ycd.anki()
-            .set_field_mappings(&[
-                FieldIndex::Term(0),
-                FieldIndex::Reading(2),
-                FieldIndex::Definition(3),
-            ])
-            .unwrap();
-
-        // 4. Action (The "Star" button)
-        let sentence = "espanol es muy bueno";
-        let res = ycd.search(sentence).unwrap();
-        let first_segment = res.into_iter().find(|s| s.results.is_some()).unwrap();
-        let results = first_segment.results.unwrap();
-        let first_entry = &results.dictionary_entries[0];
-
-        // This one call builds and adds the note
-        let note_ids = ycd.anki().add_entry(first_entry, Some(sentence)).unwrap();
-        println!("Added note IDs: {:?}", note_ids);
-
-        // 5. Cleanup
-        let client = ycd.anki().client().clone();
-        client
-            .read_arc()
-            .notes()
-            .delete_notes_by_ids(&note_ids)
-            .unwrap();
+        assert_eq!(pick_latest_modified_note_id(&[], &[50, 120]), Some(120));
+        assert_eq!(pick_latest_modified_note_id(&[], &[]), None);
     }
 }
