@@ -163,5 +163,6 @@ YCD_BENCH_DB=/path/to/your.ycd YCD_BENCH_LANG=ja cargo run --release --example p
 ```
 
 ### Other Examples
-1. [yomichan_rs_gui](http://github.com/aramrw/yomichan_rs_gui) (wip):
-<img src="https://github.com/user-attachments/assets/b32cc484-8aa0-49e9-a68b-d2730ea173ea" width=350/>
+1. https://github.com/aramrw/ycdrs
+<img width="auto" height="400" alt="image" src="https://github.com/user-attachments/assets/df03cd25-c8a7-4b8b-9813-b4e246038f61" />
+
