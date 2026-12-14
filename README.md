@@ -4,7 +4,7 @@
 > This library is unstable and **will have breaking changes**
 
 ### Features/Roadmap
-- [ ] **`Dictionary Imports`**
+- [x] **`Dictionary Imports`**
     - [x] Basic Dictionary Importing
         - [x] Index
         - [x] Tags
@@ -27,20 +27,20 @@
 
 ### [Anki (Issue Tracker)](https://github.com/aramrw/yomichan_rs/issues/18)  
 
-- [ ] **`Note creation`**
-    - [ ]  Basic Features
-    - [ ] Notes 
+- [x] **`Note creation`**
+    - [x]  Basic Features
+    - [x] Notes 
     - [x] Create new from search
     - [ ] Edit Existing
     - [ ] Delete Existing
     - [ ] Overwrite Existing
-- [ ] **`Styling`**
+- [x] **`Styling`**
 
 ### Misc
-- [ ] **`Entry Definitions`**
+- [x] **`Entry Definitions`**
     - [x] Plain Text (String)
-    - [ ] Html
-    - [ ] styles.css
+    - [x] Html
+    - [x] styles.css
 
 ## Examples
 ```rust
