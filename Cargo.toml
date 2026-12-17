@@ -16,6 +16,7 @@ yomichan_importer = { version = "0.0.3", path = "../importer", features = ["full
 anki_direct = { version = "0.1.1", path = "../anki_direct", features = [
 	"cache",
 ] }
+yomichanrs_audio = { version = "0.1.0", path = "../yomichanrs_audio", optional = true }
 
 serde = { version = "1.0", features = ["rc"] }
 serde_json = "1.0"
@@ -70,6 +71,7 @@ harness = false
 default = []
 rayon = []
 anki = []
+audio = ["dep:yomichanrs_audio"]
 # tracing is now mandatory
 pprof = ["dep:pprof"]
 

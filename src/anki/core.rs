@@ -162,17 +162,51 @@ pub struct InMemoryMedia {
     pub data: Vec<u8>,
 }
 
+/// Media source for an Anki note field: either a file on disk or raw bytes in memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaInput {
+    /// Read media bytes from a file path on disk (uses the file's basename as the Anki filename).
+    Path(PathBuf),
+    /// Attach raw media bytes directly in memory with an explicit filename.
+    Bytes(InMemoryMedia),
+}
+
+impl MediaInput {
+    /// Creates a [`MediaInput::Path`] from a filesystem path.
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        Self::Path(path.into())
+    }
+
+    /// Creates a [`MediaInput::Bytes`] from an explicit filename and raw bytes.
+    pub fn from_bytes(filename: impl Into<String>, data: Vec<u8>) -> Self {
+        Self::Bytes(InMemoryMedia {
+            filename: filename.into(),
+            data,
+        })
+    }
+}
+
+impl From<PathBuf> for MediaInput {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<InMemoryMedia> for MediaInput {
+    fn from(media: InMemoryMedia) -> Self {
+        Self::Bytes(media)
+    }
+}
+
 /// Options controlling how a [`TermDictionaryEntry`] is converted into an Anki [`Note`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteBuildOptions {
     pub sentence: Option<String>,
     pub definition_format: DefinitionFormat,
     pub definition_override: Option<String>,
-    pub term_audio: Option<PathBuf>,
-    pub sentence_audio: Option<PathBuf>,
-    pub image: Option<PathBuf>,
-    pub sentence_audio_data: Option<InMemoryMedia>,
-    pub image_data: Option<InMemoryMedia>,
+    pub term_audio: Option<MediaInput>,
+    pub sentence_audio: Option<MediaInput>,
+    pub image: Option<MediaInput>,
     pub extra_tags: Vec<String>,
     pub deck_override: Option<String>,
     pub model_override: Option<String>,
@@ -202,10 +236,9 @@ fn pick_latest_modified_note_id(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteUpdateOptions {
     pub sentence: Option<String>,
-    pub sentence_audio: Option<PathBuf>,
-    pub image: Option<PathBuf>,
-    pub sentence_audio_data: Option<InMemoryMedia>,
-    pub image_data: Option<InMemoryMedia>,
+    pub term_audio: Option<MediaInput>,
+    pub sentence_audio: Option<MediaInput>,
+    pub image: Option<MediaInput>,
     pub extra_tags: Vec<String>,
 }
 
@@ -502,6 +535,19 @@ impl DisplayAnki {
         Ok(self.with_anki_options(|opts| opts.tags().clone())?)
     }
 
+    /// Returns `true` if the active profile has an Anki field mapped to [`AnkiTermFieldType::TermAudio`].
+    pub fn has_term_audio_mapping(&self) -> bool {
+        self.with_anki_options(|opts| {
+            opts.anki_fields().as_ref().is_some_and(|fields| {
+                fields
+                    .fields()
+                    .iter()
+                    .any(|f| matches!(f, AnkiTermFieldType::TermAudio(_)))
+            })
+        })
+        .unwrap_or(false)
+    }
+
     /// Builds a note from a dictionary entry and adds it to Anki.
     pub fn add_entry(
         &self,
@@ -604,29 +650,25 @@ impl DisplayAnki {
                         fields.insert(field_name.clone(), serde_json::Value::String(s.to_string()));
                     }
                 }
+                AnkiTermFieldType::TermAudio(field_name) => {
+                    if let Some(input) = &opts.term_audio {
+                        let mut media = attach_media(input, field_name)?;
+                        media.data(None)?;
+                        audios.push(media);
+                        fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    }
+                }
                 AnkiTermFieldType::SentenceAudio(field_name) => {
-                    let media_opt = if let Some(media) = &opts.sentence_audio_data {
-                        Some(attach_media_bytes(media, field_name)?)
-                    } else if let Some(path) = &opts.sentence_audio {
-                        Some(attach_media_file(path, field_name)?)
-                    } else {
-                        None
-                    };
-                    if let Some(mut media) = media_opt {
+                    if let Some(input) = &opts.sentence_audio {
+                        let mut media = attach_media(input, field_name)?;
                         media.data(None)?;
                         audios.push(media);
                         fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
                     }
                 }
                 AnkiTermFieldType::Image(field_name) => {
-                    let media_opt = if let Some(media) = &opts.image_data {
-                        Some(attach_media_bytes(media, field_name)?)
-                    } else if let Some(path) = &opts.image {
-                        Some(attach_media_file(path, field_name)?)
-                    } else {
-                        None
-                    };
-                    if let Some(mut media) = media_opt {
+                    if let Some(input) = &opts.image {
+                        let mut media = attach_media(input, field_name)?;
                         media.data(None)?;
                         pictures.push(media);
                         fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
@@ -706,6 +748,69 @@ impl DisplayAnki {
         Ok(())
     }
 
+    /// Returns `(deck_name, term_field_name)` for the active profile when Anki fields
+    /// and a `Term` mapping are configured (`deck_name` is empty if no deck is selected).
+    pub fn active_term_cache_scope(&self) -> Option<(String, String)> {
+        let profile = self.options.read().get_current_profile().ok()?;
+        let profile_guard = profile.read();
+        let anki_opts = profile_guard.anki_options();
+        let anki_fields = anki_opts.anki_fields().as_ref()?;
+        let term_field = anki_fields.fields().iter().find_map(|f| match f {
+            AnkiTermFieldType::Term(name) => Some(name.clone()),
+            _ => None,
+        })?;
+        let deck = self
+            .deck_names()
+            .get(*anki_fields.selected_deck())
+            .cloned()
+            .unwrap_or_default();
+        Some((deck, term_field))
+    }
+
+    fn collect_terms_from_query(
+        &self,
+        query: &str,
+        term_field_name: &str,
+    ) -> Result<HashSet<String>, DisplayAnkiError> {
+        let client = self.client.read();
+        let note_ids = client.notes().find_notes(AnkiQuery::from(query))?;
+        let mut existing = HashSet::new();
+        for chunk in note_ids.chunks(500) {
+            let infos = client.notes().get_notes_infos(chunk)?;
+            for info in infos {
+                if let Some(field) = info.fields.get(term_field_name) {
+                    let cleaned = strip_html_tags(&field.value).trim().to_string();
+                    if !cleaned.is_empty() {
+                        existing.insert(cleaned.to_lowercase());
+                        existing.insert(cleaned);
+                    }
+                }
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Fetches all existing values of the active profile's mapped Term field from AnkiConnect.
+    ///
+    /// Returns `Ok(None)` when Anki fields or a `Term` field mapping are not yet configured.
+    pub fn fetch_all_existing_terms(
+        &self,
+    ) -> Result<Option<(String, String, HashSet<String>)>, DisplayAnkiError> {
+        let Some((deck_name, term_field_name)) = self.active_term_cache_scope() else {
+            return Ok(None);
+        };
+
+        let escape_anki = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let query = if !deck_name.is_empty() {
+            format!("deck:\"{}\"", escape_anki(&deck_name))
+        } else {
+            format!("{}:*", term_field_name)
+        };
+
+        let existing = self.collect_terms_from_query(&query, &term_field_name)?;
+        Ok(Some((deck_name, term_field_name, existing)))
+    }
+
     /// Checks AnkiConnect in a single batched `findNotes` + `notesInfo` pass to determine
     /// which of `terms` already exist in the active profile's mapped Term field.
     ///
@@ -725,25 +830,8 @@ impl DisplayAnki {
             return Ok(HashSet::new());
         }
 
-        let (term_field_name, deck_name) = {
-            let profile = self.options.read().get_current_profile()?;
-            let profile_guard = profile.read();
-            let anki_opts = profile_guard.anki_options();
-            let Some(anki_fields) = anki_opts.anki_fields().as_ref() else {
-                return Ok(HashSet::new());
-            };
-            let term_field = anki_fields.fields().iter().find_map(|f| match f {
-                AnkiTermFieldType::Term(name) => Some(name.clone()),
-                _ => None,
-            });
-            let Some(field_name) = term_field else {
-                return Ok(HashSet::new());
-            };
-            let deck = self
-                .deck_names()
-                .get(*anki_fields.selected_deck())
-                .cloned();
-            (field_name, deck)
+        let Some((deck_name, term_field_name)) = self.active_term_cache_scope() else {
+            return Ok(HashSet::new());
         };
 
         let escape_anki = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
@@ -752,31 +840,13 @@ impl DisplayAnki {
             .map(|t| format!("{}:\"{}\"", term_field_name, escape_anki(t)))
             .collect();
         let joined = format!("({})", clauses.join(" OR "));
-        let query = match deck_name {
-            Some(deck) if !deck.is_empty() => format!("deck:\"{}\" {}", escape_anki(&deck), joined),
-            _ => joined,
+        let query = if !deck_name.is_empty() {
+            format!("deck:\"{}\" {}", escape_anki(&deck_name), joined)
+        } else {
+            joined
         };
 
-        let client = self.client.read();
-        let note_ids = client.notes().find_notes(AnkiQuery::from(query.as_str()))?;
-        if note_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-
-        let mut existing = HashSet::new();
-        for chunk in note_ids.chunks(500) {
-            let infos = client.notes().get_notes_infos(chunk)?;
-            for info in infos {
-                if let Some(field) = info.fields.get(&term_field_name) {
-                    let cleaned = strip_html_tags(&field.value).trim().to_string();
-                    if !cleaned.is_empty() {
-                        existing.insert(cleaned.to_lowercase());
-                        existing.insert(cleaned);
-                    }
-                }
-            }
-        }
-        Ok(existing)
+        self.collect_terms_from_query(&query, &term_field_name)
     }
 
     /// Opens Anki's Card Browser filtered to notes matching `term` via AnkiConnect's `guiBrowse`.
@@ -1020,22 +1090,18 @@ impl DisplayAnki {
                     }
                 }
                 AnkiTermFieldType::TermAudio(field_name) => {
-                    if let Some(path) = &opts.term_audio {
-                        audios.push(attach_media_file(path, field_name)?);
+                    if let Some(input) = &opts.term_audio {
+                        audios.push(attach_media(input, field_name)?);
                     }
                 }
                 AnkiTermFieldType::SentenceAudio(field_name) => {
-                    if let Some(media) = &opts.sentence_audio_data {
-                        audios.push(attach_media_bytes(media, field_name)?);
-                    } else if let Some(path) = &opts.sentence_audio {
-                        audios.push(attach_media_file(path, field_name)?);
+                    if let Some(input) = &opts.sentence_audio {
+                        audios.push(attach_media(input, field_name)?);
                     }
                 }
                 AnkiTermFieldType::Image(field_name) => {
-                    if let Some(media) = &opts.image_data {
-                        pictures.push(attach_media_bytes(media, field_name)?);
-                    } else if let Some(path) = &opts.image {
-                        pictures.push(attach_media_file(path, field_name)?);
+                    if let Some(input) = &opts.image {
+                        pictures.push(attach_media(input, field_name)?);
                     }
                 }
             }
@@ -1469,6 +1535,13 @@ pub fn format_frequencies(entry: &TermDictionaryEntry, format: DefinitionFormat)
     }
 }
 
+fn attach_media(input: &MediaInput, field_name: &str) -> Result<Media, DisplayAnkiError> {
+    match input {
+        MediaInput::Path(path) => attach_media_file(path, field_name),
+        MediaInput::Bytes(media) => attach_media_bytes(media, field_name),
+    }
+}
+
 fn attach_media_file(path: &Path, field_name: &str) -> Result<Media, DisplayAnkiError> {
     let source = MediaSource::from_path(path)
         .map_err(|e| DisplayAnkiError::Custom(format!("Invalid media path: {e}")))?;
@@ -1691,8 +1764,8 @@ mod displayanki {
                 &NoteBuildOptions {
                     sentence: Some("Ich konnte ihn nicht <span class=\"highlight\">aufspüren</span>.".to_string()),
                     definition_format: DefinitionFormat::Html,
-                    term_audio: Some(audio_path.clone()),
-                    image: Some(img_path.clone()),
+                    term_audio: Some(MediaInput::Path(audio_path.clone())),
+                    image: Some(MediaInput::Path(img_path.clone())),
                     extra_tags: vec!["sao".to_string()],
                     ..Default::default()
                 },
@@ -1865,6 +1938,7 @@ mod displayanki {
                     name: "mem_model".to_string(),
                     fields: vec![
                         "Word".to_string(),
+                        "TermAudio".to_string(),
                         "SentenceAudio".to_string(),
                         "Picture".to_string(),
                     ],
@@ -1889,6 +1963,7 @@ mod displayanki {
                 "Default",
                 &[
                     AnkiTermFieldType::Term("Word".to_string()),
+                    AnkiTermFieldType::TermAudio("TermAudio".to_string()),
                     AnkiTermFieldType::SentenceAudio("SentenceAudio".to_string()),
                     AnkiTermFieldType::Image("Picture".to_string()),
                 ],
@@ -1929,27 +2004,35 @@ mod displayanki {
             .build_note(
                 &entry,
                 &NoteBuildOptions {
-                    sentence_audio: Some(base.join("missing.mp3")),
-                    image: Some(base.join("missing.webp")),
-                    sentence_audio_data: Some(InMemoryMedia {
+                    term_audio: Some(MediaInput::from_bytes(
+                        "term_123.mp3",
+                        b"INMEM_TERM_MP3".to_vec(),
+                    )),
+                    sentence_audio: Some(MediaInput::Bytes(InMemoryMedia {
                         filename: "clip_123.mp3".to_string(),
                         data: audio_bytes.clone(),
-                    }),
-                    image_data: Some(InMemoryMedia {
+                    })),
+                    image: Some(MediaInput::Bytes(InMemoryMedia {
                         filename: "clip_123.webp".to_string(),
                         data: image_bytes.clone(),
-                    }),
+                    })),
                     ..Default::default()
                 },
             )
             .unwrap();
 
         let note_json = serde_json::to_value(&note).unwrap();
-        assert_eq!(note_json["audio"][0]["filename"], "clip_123.mp3");
+        assert_eq!(note_json["audio"][0]["filename"], "term_123.mp3");
         assert!(note_json["audio"][0].get("path").is_none());
-        assert!(note_json["audio"][0].get("url").is_none());
         assert_eq!(
             note_json["audio"][0]["data"].as_str(),
+            Some("SU5NRU1fVEVSTV9NUDM=")
+        );
+        assert_eq!(note_json["audio"][1]["filename"], "clip_123.mp3");
+        assert!(note_json["audio"][1].get("path").is_none());
+        assert!(note_json["audio"][1].get("url").is_none());
+        assert_eq!(
+            note_json["audio"][1]["data"].as_str(),
             Some("SU5NRU1fTVAzX0RBVEE=")
         );
         assert_eq!(note_json["picture"][0]["filename"], "clip_123.webp");
@@ -2027,11 +2110,11 @@ mod displayanki {
                 1700000000123,
                 &NoteUpdateOptions {
                     sentence: Some("  Nueva frase  ".to_string()),
-                    sentence_audio: Some(audio_file),
-                    image_data: Some(InMemoryMedia {
+                    sentence_audio: Some(MediaInput::Path(audio_file)),
+                    image: Some(MediaInput::Bytes(InMemoryMedia {
                         filename: "clip_upd.webp".to_string(),
                         data: b"INMEM_WEBP_DATA".to_vec(),
-                    }),
+                    })),
                     extra_tags: vec![
                         "mpv".to_string(),
                         "show ep 1".to_string(),

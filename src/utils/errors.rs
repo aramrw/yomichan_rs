@@ -61,6 +61,9 @@ pub enum YomichanError {
     #[cfg(feature = "anki")]
     #[error("[yc_error::<anki>]:\n  {0}")]
     Anki(#[from] DisplayAnkiError),
+    #[cfg(feature = "audio")]
+    #[error("[yc_error::<audio>]:\n  {0}")]
+    Audio(#[from] yomichanrs_audio::AudioError),
     #[error("[yc_error::<init>]:\n  {0}")]
     Init(#[from] InitError),
     #[error("[yc_error::<search>]:\n  {0}")]

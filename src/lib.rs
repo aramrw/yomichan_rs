@@ -93,7 +93,8 @@
 /// Anki integration and note generation.
 #[cfg(feature = "anki")]
 pub mod anki;
-/// Audio playback and management.
+/// Term audio resolution and downloading.
+#[cfg(feature = "audio")]
 pub mod audio;
 mod backend;
 /// Database interaction, schema definition, and import logic.
@@ -347,6 +348,56 @@ impl Yomichan {
             segments,
             original_text: text.to_string(),
         })
+    }
+
+    /// Resolves candidate term audio entries for `(term, reading)` using the active profile's
+    /// language and audio source settings.
+    #[cfg(feature = "audio")]
+    pub fn resolve_term_audio(
+        &self,
+        term: &str,
+        reading: &str,
+    ) -> Result<Vec<audio::SourceResolution>, YomichanError> {
+        let client = audio::AudioClient::new()?;
+        let (language, audio_opts) = self.with_profile(|profile| {
+            (
+                profile.options().general.language.clone(),
+                profile.options().audio.clone(),
+            )
+        })?;
+        Ok(audio::resolve_audio_with_options(
+            &client,
+            &audio_opts,
+            &language,
+            term,
+            reading,
+        ))
+    }
+
+    /// Downloads the first valid term audio for `(term, reading)` using the active profile's
+    /// language and audio source settings.
+    #[cfg(feature = "audio")]
+    pub fn download_term_audio(
+        &self,
+        term: &str,
+        reading: &str,
+        preferred_audio_index: Option<usize>,
+    ) -> Result<audio::DownloadedAudio, YomichanError> {
+        let client = audio::AudioClient::new()?;
+        let (language, audio_opts) = self.with_profile(|profile| {
+            (
+                profile.options().general.language.clone(),
+                profile.options().audio.clone(),
+            )
+        })?;
+        Ok(audio::download_audio_with_options(
+            &client,
+            &audio_opts,
+            &language,
+            term,
+            reading,
+            preferred_audio_index,
+        )?)
     }
 
     /// Deletes all database files and directories associated with Yomichan in the given path.

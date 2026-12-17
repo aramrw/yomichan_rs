@@ -2854,7 +2854,119 @@ impl Translator {
             enabled_dictionary_map,
             match_type,
         );
+        self._filter_dictionary_deinflections_by_inferred_pos(
+            language,
+            &mut dictionary_deinflections,
+            enabled_dictionary_map,
+        );
         dictionary_deinflections
+    }
+
+    fn _is_verbal_dictionary_inflection_rule(rule: &str) -> bool {
+        rule.split(|c: char| !c.is_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .any(|tok| {
+                matches!(
+                    tok.to_ascii_lowercase().as_str(),
+                    "indicative"
+                        | "subjunctive"
+                        | "imperative"
+                        | "preterite"
+                        | "imperfect"
+                        | "pluperfect"
+                        | "aorist"
+                        | "conditional"
+                        | "infinitive"
+                        | "participle"
+                        | "gerund"
+                        | "supine"
+                        | "past"
+                        | "present"
+                        | "future"
+                )
+            })
+    }
+
+    fn _infer_dictionary_deinflection_conditions(
+        &self,
+        language: &str,
+        chains: &[InternalInflectionRuleChainCandidate],
+    ) -> usize {
+        if chains.is_empty() {
+            return 0;
+        }
+        let v_flag = self
+            .mlt
+            .get_condition_flags_from_condition_type(language, "v");
+        if v_flag == 0 {
+            return 0;
+        }
+        let all_verbal = chains.iter().all(|chain| {
+            chain
+                .inflection_rules
+                .iter()
+                .any(|rule| Self::_is_verbal_dictionary_inflection_rule(rule))
+        });
+        if all_verbal {
+            v_flag
+        } else {
+            0
+        }
+    }
+
+    fn _filter_dictionary_deinflections_by_inferred_pos(
+        &self,
+        language: &str,
+        dictionary_deinflections: &mut [DatabaseDeinflection],
+        enabled_dictionary_map: &FindTermDictionaryMap,
+    ) {
+        for deinflection in dictionary_deinflections.iter_mut() {
+            let inferred_cond = self._infer_dictionary_deinflection_conditions(
+                language,
+                &deinflection.inflection_rule_chain_candidates,
+            );
+            if inferred_cond == 0 {
+                continue;
+            }
+
+            let mut filterable_dicts: FastHashSet<String> = FastHashSet::default();
+            for entry in &deinflection.database_entries {
+                let pos_filter_enabled = enabled_dictionary_map
+                    .get(&entry.dictionary)
+                    .map(|ed| ed.parts_of_speech_filter)
+                    .unwrap_or(true);
+                if !pos_filter_enabled {
+                    continue;
+                }
+                let has_content = entry
+                    .definitions
+                    .iter()
+                    .any(|def| !matches!(def, TermGlossaryGroupType::Deinflection(_)));
+                if !has_content {
+                    continue;
+                }
+                let def_cond = self
+                    .mlt
+                    .get_condition_flags_from_parts_of_speech(language, &entry.rules);
+                if LanguageTransformer::conditions_match(inferred_cond, def_cond) {
+                    filterable_dicts.insert(entry.dictionary.clone());
+                }
+            }
+
+            if filterable_dicts.is_empty() {
+                continue;
+            }
+
+            deinflection.database_entries.retain(|entry| {
+                if !filterable_dicts.contains(entry.dictionary.as_str()) {
+                    return true;
+                }
+                let def_cond = self
+                    .mlt
+                    .get_condition_flags_from_parts_of_speech(language, &entry.rules);
+                LanguageTransformer::conditions_match(inferred_cond, def_cond)
+            });
+        }
     }
 
     fn _collect_dictionary_deinflections(
@@ -4634,5 +4746,179 @@ mod tests {
             out[0].inflection_rule_chain_candidates[0].source,
             InflectionSource::Dictionary
         );
+    }
+
+    #[test]
+    fn filter_dictionary_deinflections_filters_non_verbs_when_dict_has_verb_pos() {
+        let translator = Translator::new(Arc::new(DummyDb));
+        let enabled = make_test_dict_map();
+
+        let mut sein_verb = make_content_entry("sein");
+        sein_verb.id = "sein-verb".to_string();
+        sein_verb.rules = vec!["v".to_string()];
+
+        let mut sein_det = make_content_entry("sein");
+        sein_det.id = "sein-det".to_string();
+        sein_det.rules = vec![];
+
+        let mut d = Translator::_create_deinflection(
+            "wäre",
+            "wäre",
+            "sein",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Dictionary,
+                inflection_rules: smallvec![CompactString::from(
+                    "first/third-person singular subjunctive II"
+                )],
+            }],
+        );
+        d.database_entries = vec![sein_verb, sein_det];
+
+        let mut slice = vec![d];
+        translator._filter_dictionary_deinflections_by_inferred_pos("de", &mut slice, &enabled);
+
+        assert_eq!(slice[0].database_entries.len(), 1);
+        assert_eq!(slice[0].database_entries[0].id, "sein-verb");
+    }
+
+    #[test]
+    fn filter_dictionary_deinflections_keeps_entries_when_dict_lacks_pos_tags() {
+        let translator = Translator::new(Arc::new(DummyDb));
+        let enabled = make_test_dict_map();
+
+        let mut e1 = make_content_entry("sein");
+        e1.id = "untagged-1".to_string();
+        let mut e2 = make_content_entry("sein");
+        e2.id = "untagged-2".to_string();
+
+        let mut d = Translator::_create_deinflection(
+            "wäre",
+            "wäre",
+            "sein",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Dictionary,
+                inflection_rules: smallvec![CompactString::from("preterite")],
+            }],
+        );
+        d.database_entries = vec![e1, e2];
+
+        let mut slice = vec![d];
+        translator._filter_dictionary_deinflections_by_inferred_pos("de", &mut slice, &enabled);
+
+        assert_eq!(slice[0].database_entries.len(), 2);
+    }
+
+    #[test]
+    fn filter_dictionary_deinflections_isolates_per_dictionary_and_respects_flag() {
+        let translator = Translator::new(Arc::new(DummyDb));
+        let mut enabled = make_test_dict_map();
+        enabled.insert(
+            "untagged-dict".to_string(),
+            FindTermDictionary {
+                index: 1,
+                alias: "untagged-dict".to_string(),
+                allow_secondary_searches: false,
+                parts_of_speech_filter: true,
+                use_deinflections: true,
+            },
+        );
+
+        let mut a_verb = make_content_entry("sein");
+        a_verb.id = "a-verb".to_string();
+        a_verb.rules = vec!["v".to_string()];
+
+        let mut a_det = make_content_entry("sein");
+        a_det.id = "a-det".to_string();
+        a_det.rules = vec![];
+
+        let mut b_untagged = make_content_entry("sein");
+        b_untagged.id = "b-untagged".to_string();
+        b_untagged.dictionary = "untagged-dict".to_string();
+
+        let mut d = Translator::_create_deinflection(
+            "wäre",
+            "wäre",
+            "sein",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Dictionary,
+                inflection_rules: smallvec![CompactString::from("subjunctive II")],
+            }],
+        );
+        d.database_entries = vec![a_verb.clone(), a_det.clone(), b_untagged.clone()];
+
+        let mut slice = vec![d];
+        translator._filter_dictionary_deinflections_by_inferred_pos("de", &mut slice, &enabled);
+
+        let ids: Vec<&str> = slice[0]
+            .database_entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["a-verb", "b-untagged"]);
+
+        // Now disable parts_of_speech_filter on wty-de-en
+        enabled.get_mut("wty-de-en").unwrap().parts_of_speech_filter = false;
+        let mut d2 = Translator::_create_deinflection(
+            "wäre",
+            "wäre",
+            "sein",
+            0,
+            vec![],
+            vec![InternalInflectionRuleChainCandidate {
+                source: InflectionSource::Dictionary,
+                inflection_rules: smallvec![CompactString::from("subjunctive II")],
+            }],
+        );
+        d2.database_entries = vec![a_verb, a_det, b_untagged];
+        let mut slice2 = vec![d2];
+        translator._filter_dictionary_deinflections_by_inferred_pos("de", &mut slice2, &enabled);
+        assert_eq!(slice2[0].database_entries.len(), 3);
+    }
+
+    #[test]
+    fn filter_dictionary_deinflections_skips_non_verbal_rules() {
+        let translator = Translator::new(Arc::new(DummyDb));
+        let enabled = make_test_dict_map();
+
+        for rule in [
+            "accusative first-person singular personal pronoun",
+            "comparative",
+            "dative plural strong",
+        ] {
+            let mut verb_entry = make_content_entry("test");
+            verb_entry.id = "v".to_string();
+            verb_entry.rules = vec!["v".to_string()];
+
+            let mut non_verb = make_content_entry("test");
+            non_verb.id = "other".to_string();
+            non_verb.rules = vec![];
+
+            let mut d = Translator::_create_deinflection(
+                "x",
+                "x",
+                "test",
+                0,
+                vec![],
+                vec![InternalInflectionRuleChainCandidate {
+                    source: InflectionSource::Dictionary,
+                    inflection_rules: smallvec![CompactString::from(rule)],
+                }],
+            );
+            d.database_entries = vec![verb_entry, non_verb];
+
+            let mut slice = vec![d];
+            translator._filter_dictionary_deinflections_by_inferred_pos("de", &mut slice, &enabled);
+            assert_eq!(
+                slice[0].database_entries.len(),
+                2,
+                "Rule {rule:?} must not filter out non-verb entries"
+            );
+        }
     }
 }

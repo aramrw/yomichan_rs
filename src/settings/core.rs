@@ -42,7 +42,12 @@ pub struct GlobalDatabaseOptions {
 ///
 /// This struct holds all global configuration options for the Yomichan application,
 /// including user profiles, current profile selection, and global Anki settings.
-#[native_model(id = 20, version = 1, with = native_model::postcard_1_0::PostCard)]
+#[native_model(
+    id = 20,
+    version = 2,
+    from = YomichanOptionsV1,
+    with = native_model::postcard_1_0::PostCard
+)]
 #[derive(
     Clone, Debug, PartialEq, Serialize, Deserialize, Default, Getters, MutGetters, Setters,
 )]
@@ -573,28 +578,188 @@ pub struct PopupWindowOptions {
     pub window_state: PopupWindowState,
 }
 
-/// Options for audio playback.
+/// Fallback sound played when no term audio is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AudioFallbackSoundType {
+    None,
+    #[default]
+    Click,
+    Bloop,
+}
+
+/// Options for audio playback and term audio resolution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct AudioOptions {
     /// Whether audio playback is enabled.
+    #[default(true)]
     pub enabled: bool,
     /// The volume for audio playback (0-100).
+    #[default(100)]
     pub volume: u8,
     /// Whether audio should play automatically.
     pub auto_play: bool,
+    /// Fallback sound type when no audio is found.
+    pub fallback_sound_type: AudioFallbackSoundType,
     /// A list of audio sources to use, in order of preference.
     pub sources: Vec<AudioSourceOptions>,
+    /// Whether Yomitan's default built-in audio sources (such as LanguagePod101) are enabled as fallbacks.
+    #[default(true)]
+    pub enable_default_audio_sources: bool,
 }
 
 /// Options for a single audio source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct AudioSourceOptions {
-    /// The type of audio source (e.g., Jpod101, TextToSpeech).
+    /// The type of audio source (e.g., LanguagePod101, Custom, CustomJson).
     pub audio_source_type: AudioSourceType,
     /// The URL for custom audio sources.
     pub url: String,
     /// The voice to use for text-to-speech sources.
     pub voice: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct AudioOptionsV1 {
+    pub enabled: bool,
+    pub volume: u8,
+    pub auto_play: bool,
+    pub sources: Vec<AudioSourceOptions>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ProfileOptionsV1 {
+    pub general: GeneralOptions,
+    pub popup_window: PopupWindowOptions,
+    pub audio: AudioOptionsV1,
+    pub scanning: ScanningOptions,
+    pub translation: TranslationOptions,
+    pub dictionaries: IndexMap<String, DictionaryOptions>,
+    pub parsing: ParsingOptions,
+    pub anki: AnkiOptions,
+    pub sentence_parsing: SentenceParsingOptions,
+    pub inputs: InputsOptions,
+    pub clipboard: ClipboardOptions,
+    pub accessibility: AccessibilityOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct YomichanProfileV1 {
+    pub name: String,
+    pub condition_groups: Vec<ProfileConditionGroup>,
+    pub options: ProfileOptionsV1,
+}
+
+#[native_model(id = 20, version = 1, with = native_model::postcard_1_0::PostCard)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct YomichanOptionsV1 {
+    id: String,
+    pub version: String,
+    pub profiles: IndexMap<String, Ptr<YomichanProfileV1>>,
+    pub current_profile: usize,
+    pub global: GlobalOptions,
+    pub anki: Ptr<GlobalAnkiOptions>,
+}
+
+impl From<YomichanOptionsV1> for YomichanOptions {
+    fn from(v1: YomichanOptionsV1) -> Self {
+        let profiles = v1
+            .profiles
+            .into_iter()
+            .map(|(k, ptr)| {
+                let p1 = ptr.read_arc().clone();
+                let upgraded_audio = if !p1.options.audio.enabled
+                    && p1.options.audio.volume == 0
+                    && !p1.options.audio.auto_play
+                    && p1.options.audio.sources.is_empty()
+                {
+                    AudioOptions::default()
+                } else {
+                    AudioOptions {
+                        enabled: p1.options.audio.enabled,
+                        volume: p1.options.audio.volume,
+                        auto_play: p1.options.audio.auto_play,
+                        fallback_sound_type: AudioFallbackSoundType::default(),
+                        sources: p1.options.audio.sources,
+                        enable_default_audio_sources: true,
+                    }
+                };
+                let p2 = YomichanProfile {
+                    name: p1.name,
+                    condition_groups: p1.condition_groups,
+                    options: ProfileOptions {
+                        general: p1.options.general,
+                        popup_window: p1.options.popup_window,
+                        audio: upgraded_audio,
+                        scanning: p1.options.scanning,
+                        translation: p1.options.translation,
+                        dictionaries: p1.options.dictionaries,
+                        parsing: p1.options.parsing,
+                        anki: p1.options.anki,
+                        sentence_parsing: p1.options.sentence_parsing,
+                        inputs: p1.options.inputs,
+                        clipboard: p1.options.clipboard,
+                        accessibility: p1.options.accessibility,
+                    },
+                };
+                (k, Ptr::new(p2))
+            })
+            .collect();
+
+        Self {
+            id: v1.id,
+            version: v1.version,
+            profiles,
+            current_profile: v1.current_profile,
+            global: v1.global,
+            anki: v1.anki,
+        }
+    }
+}
+
+impl From<YomichanOptions> for YomichanOptionsV1 {
+    fn from(v2: YomichanOptions) -> Self {
+        let profiles = v2
+            .profiles
+            .into_iter()
+            .map(|(k, ptr)| {
+                let p2 = ptr.read_arc().clone();
+                let p1 = YomichanProfileV1 {
+                    name: p2.name,
+                    condition_groups: p2.condition_groups,
+                    options: ProfileOptionsV1 {
+                        general: p2.options.general,
+                        popup_window: p2.options.popup_window,
+                        audio: AudioOptionsV1 {
+                            enabled: p2.options.audio.enabled,
+                            volume: p2.options.audio.volume,
+                            auto_play: p2.options.audio.auto_play,
+                            sources: p2.options.audio.sources,
+                        },
+                        scanning: p2.options.scanning,
+                        translation: p2.options.translation,
+                        dictionaries: p2.options.dictionaries,
+                        parsing: p2.options.parsing,
+                        anki: p2.options.anki,
+                        sentence_parsing: p2.options.sentence_parsing,
+                        inputs: p2.options.inputs,
+                        clipboard: p2.options.clipboard,
+                        accessibility: p2.options.accessibility,
+                    },
+                };
+                (k, Ptr::new(p1))
+            })
+            .collect();
+
+        Self {
+            id: v2.id,
+            version: v2.version,
+            profiles,
+            current_profile: v2.current_profile,
+            global: v2.global,
+            anki: v2.anki,
+        }
+    }
 }
 
 /// Options for text scanning behavior.
@@ -1572,17 +1737,26 @@ pub enum PopupWindowState {
 
 /// When searching for audio, the sources are checked in order until the first valid source is found.
 /// This allows for selecting a fallback source if the first choice is not available.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AudioSourceType {
     #[default]
+    #[serde(alias = "jpod101")]
     Jpod101,
-    Jpod101Alternate,
+    #[serde(alias = "Jpod101Alternate", alias = "language-pod-101")]
+    LanguagePod101,
+    #[serde(alias = "jisho")]
     Jisho,
+    #[serde(alias = "lingua-libre")]
     LinguaLibre,
+    #[serde(alias = "wiktionary")]
     Wiktionary,
+    #[serde(alias = "text-to-speech")]
     TextToSpeech,
+    #[serde(alias = "text-to-speech-reading")]
     TextToSpeechReading,
+    #[serde(alias = "custom")]
     Custom,
+    #[serde(alias = "custom-json")]
     CustomJson,
 }
 
@@ -1841,5 +2015,89 @@ mod settings_tests {
         let prof = prof_ptr.read_arc();
         let keys: Vec<String> = prof.dictionaries().keys().cloned().collect();
         assert_eq!(keys, vec!["Gamma", "Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn yomichan_options_upgrades_from_v1_to_v2() {
+        let mut base_v2 = YomichanOptions::new();
+        {
+            let prof_ptr = base_v2.get_current_profile().unwrap();
+            let mut prof = prof_ptr.write_arc();
+            prof.set_language("es");
+            prof.options.audio.enabled = false;
+            prof.options.audio.volume = 75;
+            prof.options.audio.auto_play = true;
+            prof.options.audio.sources = vec![
+                AudioSourceOptions {
+                    audio_source_type: AudioSourceType::CustomJson,
+                    url: "http://127.0.0.1:5050/?term={term}".to_string(),
+                    voice: String::new(),
+                },
+                AudioSourceOptions {
+                    audio_source_type: AudioSourceType::LanguagePod101,
+                    url: String::new(),
+                    voice: String::new(),
+                },
+            ];
+        }
+
+        let v1: YomichanOptionsV1 = base_v2.into();
+        let v1_bytes = native_model::encode(&v1).expect("encode YomichanOptionsV1");
+
+        let (decoded, source_version) =
+            native_model::decode::<YomichanOptions>(v1_bytes).expect("upgrade v1 -> v2");
+        assert_eq!(source_version, 1);
+
+        let prof_ptr = decoded.get_current_profile().unwrap();
+        let prof = prof_ptr.read_arc();
+        assert_eq!(prof.options.general.language, "es");
+        assert!(!prof.options.audio.enabled);
+        assert_eq!(prof.options.audio.volume, 75);
+        assert!(prof.options.audio.auto_play);
+        assert_eq!(
+            prof.options.audio.fallback_sound_type,
+            AudioFallbackSoundType::Click
+        );
+        assert!(prof.options.audio.enable_default_audio_sources);
+        assert_eq!(prof.options.audio.sources.len(), 2);
+        assert_eq!(
+            prof.options.audio.sources[0].audio_source_type,
+            AudioSourceType::CustomJson
+        );
+        assert_eq!(
+            prof.options.audio.sources[1].audio_source_type,
+            AudioSourceType::LanguagePod101
+        );
+    }
+
+    #[test]
+    fn yomichan_options_v1_zero_audio_upgrades_to_yomitan_defaults() {
+        let mut base_v2 = YomichanOptions::new();
+        {
+            let prof_ptr = base_v2.get_current_profile().unwrap();
+            let mut prof = prof_ptr.write_arc();
+            prof.options.audio.enabled = false;
+            prof.options.audio.volume = 0;
+            prof.options.audio.auto_play = false;
+            prof.options.audio.sources.clear();
+        }
+
+        let v1: YomichanOptionsV1 = base_v2.into();
+        let v1_bytes = native_model::encode(&v1).expect("encode YomichanOptionsV1");
+
+        let (decoded, source_version) =
+            native_model::decode::<YomichanOptions>(v1_bytes).expect("upgrade v1 -> v2");
+        assert_eq!(source_version, 1);
+
+        let prof_ptr = decoded.get_current_profile().unwrap();
+        let prof = prof_ptr.read_arc();
+        assert!(prof.options.audio.enabled);
+        assert_eq!(prof.options.audio.volume, 100);
+        assert!(!prof.options.audio.auto_play);
+        assert_eq!(
+            prof.options.audio.fallback_sound_type,
+            AudioFallbackSoundType::Click
+        );
+        assert!(prof.options.audio.enable_default_audio_sources);
     }
 }

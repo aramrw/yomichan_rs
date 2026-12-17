@@ -157,4 +157,73 @@ fn test_german_lemmatization_regressions_from_sao_ep2() {
         freqs.iter().any(|f| f.normalized > 0.9),
         "Expected high normalized frequency for 'sein', got {freqs:?}"
     );
+
+    // "Wäre" must return only the verb "sein" (no "Ware", no "sein" determiner "his",
+    // and no bogus "preterite -> present indicative" chain).
+    assert_eq!(all_lemmas(&ycd, "Wäre"), vec!["sein"]);
+    let waere_res = ycd.search("Wäre").unwrap();
+    let waere_entry = &waere_res
+        .segments
+        .iter()
+        .find(|s| !s.entries.is_empty())
+        .expect("Expected segment for 'Wäre'")
+        .entries[0];
+    assert!(
+        waere_entry.headwords[0]
+            .word_classes
+            .iter()
+            .any(|wc| wc == "v"),
+        "Expected 'Wäre' -> 'sein' to have verb word class, got {:?}",
+        waere_entry.headwords[0].word_classes
+    );
+    assert!(
+        !waere_entry.inflection_rule_chain_candidates.iter().any(|c| {
+            c.inflection_rules.iter().any(|r| r.name == "preterite")
+                && c.inflection_rules
+                    .iter()
+                    .any(|r| r.name == "present indicative")
+        }),
+        "Unexpected 'preterite -> present indicative' chain on 'Wäre': {:?}",
+        waere_entry.inflection_rule_chain_candidates
+    );
+
+    // "wollte" must resolve to verb "wollen", not adjective "wollen"
+    let wollte_res = ycd.search("wollte").unwrap();
+    let wollte_entries = &wollte_res
+        .segments
+        .iter()
+        .find(|s| !s.entries.is_empty())
+        .expect("Expected segment for 'wollte'")
+        .entries;
+    assert!(
+        wollte_entries.iter().any(|e| {
+            e.headwords
+                .iter()
+                .any(|hw| hw.term == "wollen" && hw.word_classes.iter().any(|wc| wc == "v"))
+        }),
+        "Expected verb 'wollen' for 'wollte'"
+    );
+    assert!(
+        !wollte_entries.iter().any(|e| {
+            e.headwords.iter().any(|hw| {
+                hw.term == "wollen"
+                    && hw.word_classes.iter().any(|wc| wc == "adj")
+                    && !hw.word_classes.iter().any(|wc| wc == "v")
+            })
+        }),
+        "Unexpected adjective 'wollen' for verbal form 'wollte'"
+    );
+
+    // Non-verbal pronouns and adverbs must not be dropped by verbal POS filtering
+    assert!(
+        !all_lemmas(&ycd, "mich").is_empty(),
+        "Expected results for pronoun 'mich'"
+    );
+    let lieber_lemmas = all_lemmas(&ycd, "lieber");
+    assert!(
+        lieber_lemmas
+            .iter()
+            .any(|t| matches!(t.as_str(), "lieber" | "gern" | "lieb")),
+        "Expected 'lieber'/'gern'/'lieb' for 'lieber', got {lieber_lemmas:?}"
+    );
 }
