@@ -17,7 +17,7 @@
 //! # use yomichan_rs::Yomichan;
 //! # let ycd = Yomichan::new("db.ycd").unwrap();
 //! let text = "これはテストです。";
-//! let search_result = ycd.search_structured(text).unwrap();
+//! let search_result = ycd.search(text).unwrap();
 //!
 //! for segment in search_result.segments {
 //!     if !segment.entries.is_empty() {

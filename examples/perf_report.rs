@@ -113,8 +113,8 @@ fn run_real_db_suite(db_path: &str) {
     measure_case("yomichan::search_first(query)", 20, 400, || {
         let _ = std::hint::black_box(ycd.search_first(&probe));
     });
-    measure_case("yomichan::search_structured(sentence)", 10, 120, || {
-        let _ = std::hint::black_box(ycd.search_structured(&sentence));
+    measure_case("yomichan::search(sentence)", 10, 120, || {
+        let _ = std::hint::black_box(ycd.search(&sentence));
     });
 }
 

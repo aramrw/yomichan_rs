@@ -27,7 +27,7 @@ pub struct EntryInflectionRuleChainCandidatesKey {
 /// Helper enum to match expected schema types more accurately.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NumOrStr {
-    Num(i128),
+    Num(i64),
     Str(String),
 }
 
@@ -93,31 +93,31 @@ pub enum DictionaryEntryType {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KanjiStat {
     /// The name of the stat.
-    name: String,
+    pub name: String,
     /// The category of the stat.
-    category: String,
+    pub category: String,
     /// A description of the stat.
-    content: String,
+    pub content: String,
     /// A number indicating the sorting order of the stat.
-    order: u16,
+    pub order: u16,
     /// A score value for the stat.
-    score: u64,
+    pub score: u64,
     /// The name of the dictionary that the stat originated from.
-    dictionary: String,
+    pub dictionary: String,
     /// A value for the stat.
-    value: NumOrStr,
+    pub value: NumOrStr,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KanjiFrequency {
-    index: u64,
-    dictionary: String,
-    dictionary_index: u16,
-    dictionary_priority: u16,
-    character: String,
-    frequency: NumOrStr,
-    display_value: Option<String>,
-    display_value_parsed: bool,
+    pub index: u64,
+    pub dictionary: String,
+    pub dictionary_index: u16,
+    pub dictionary_priority: u16,
+    pub character: String,
+    pub frequency: NumOrStr,
+    pub display_value: Option<String>,
+    pub display_value_parsed: bool,
 }
 
 /// An object with groups of stats about a kanji character.
@@ -128,23 +128,23 @@ pub type KanjiStatGroups = IndexMap<String, Vec<KanjiStat>>;
 pub struct KanjiDictionaryEntry {
     /// The type of the entry.
     /// Should be `"kanji"` in the json.
-    entry_type: DictionaryEntryType,
+    pub entry_type: DictionaryEntryType,
     /// The kanji character that was looked up.
-    character: String,
+    pub character: String,
     /// The name of the dictionary that the information originated from.
-    dictionary: String,
+    pub dictionary: String,
     /// Onyomi readings for the kanji character.
-    onyomi: Vec<String>,
+    pub onyomi: Vec<String>,
     /// Kunyomi readings for the kanji character.
-    kunyomi: Vec<String>,
+    pub kunyomi: Vec<String>,
     /// Tags for the kanji character.
-    tags: Vec<DictionaryTag>,
+    pub tags: Vec<DictionaryTag>,
     /// An object containing stats about the kanji character.
-    stats: KanjiStatGroups,
+    pub stats: KanjiStatGroups,
     /// Definitions for the kanji character.
-    definitions: Vec<String>,
+    pub definitions: Vec<String>,
     /// Frequency information for the kanji character.
-    frequencies: Vec<KanjiFrequency>,
+    pub frequencies: Vec<KanjiFrequency>,
 }
 
 // #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,7 +190,7 @@ pub struct TermFrequency {
     /// Whether or not the frequency had an explicit reading specified.
     pub has_reading: bool,
     /// The frequency for the term, as a number of occurrences or an overall rank.
-    pub frequency: i128,
+    pub frequency: i64,
     /// A display value to show to the user.
     pub display_value: Option<String>,
     /// Whether or not the displayValue string was parsed to determine the frequency value.
@@ -240,14 +240,14 @@ pub struct TermDefinition {
     /// The user-defined alias for the source dictionary.
     pub dictionary_alias: String,
     /// A relevance score assigned to the definition, used for ranking search results.
-    pub score: i128,
+    pub score: i64,
     /// A sorting value derived from the term's frequency, used to order definitions
     /// by how common they are.
-    pub frequency_order: i128,
+    pub frequency_order: i64,
     /// A list of database sequence numbers associated with the term. A value of `-1`
     /// indicates no sequence number. Multiple values can exist if definitions with
     /// different sequences were merged.
-    pub sequences: Vec<i128>,
+    pub sequences: Vec<i64>,
     /// Indicates if this definition is from a primary source (i.e., directly from the
     /// initial search text) or a related term.
     pub is_primary: bool,
@@ -329,9 +329,9 @@ pub struct TermDictionaryEntry {
     /// from an inflected form in the original text.
     pub inflection_rule_chain_candidates: Vec<InflectionRuleChainCandidate>,
     /// A relevance score for the entire dictionary entry.
-    pub score: i128,
+    pub score: i64,
     /// A sorting value based on the term's overall frequency.
-    pub frequency_order: i128,
+    pub frequency_order: i64,
     /// The user-defined alias of the dictionary this entry belongs to.
     pub dictionary_alias: String,
     /// The index of the source dictionary in the user's configured list.

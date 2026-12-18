@@ -7,20 +7,25 @@
 //! Picks the first available deck and model + automatically map dictionary fields to Anki fields.
 //!
 //! ```rust,no_run
-//! let mut ycd = Yomichan::new("path/to/db").unwrap();
-//! ycd.set_language("ja");
+//! use yomichan_rs::Yomichan;
 //!
-//! let display_anki = ycd.display_anki().read_arc();
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let ycd = Yomichan::new("path/to/db.ycd")?;
+//! ycd.set_language("ja")?;
+//!
+//! let display_anki = ycd.anki();
 //!
 //! // Auto-configure everything
-//! display_anki.configure_note_creation_auto().unwrap();
+//! display_anki.configure_note_creation_auto()?;
 //!
 //! // Search and add
-//! let res = ycd.search("日本語が好きです").unwrap();
-//! let first_entry = &res[0].results.as_ref().unwrap().dictionary_entries[0];
+//! let res = ycd.search("日本語が好きです")?;
+//! let first_entry = &res.segments[0].entries[0];
 //!
-//! let note_ids = display_anki.add_entry(first_entry, Some("日本語が好きです")).unwrap();
+//! let note_ids = display_anki.add_entry(first_entry, Some("日本語が好きです"))?;
 //! println!("Added note ID: {}", note_ids[0]);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## Example 2: Streamlined Manual Setup
@@ -29,25 +34,29 @@
 //! deck, model, and fields to map to:
 //!
 //! ```rust,no_run
-//! # use my_crate::{Yomichan, settings::FieldIndex};
-//! # let mut ycd = Yomichan::new("path/to/db").unwrap();
+//! use yomichan_rs::{Yomichan, settings::core::FieldIndex};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let ycd = Yomichan::new("path/to/db.ycd")?;
 //! // pulls anki maps from open anki connection
-//! ycd.anki().update_all_anki_maps().unwrap();
+//! ycd.anki().update_all_anki_maps()?;
 //!
 //! // 2. store deck & [Note] model names
 //! let decks = ycd.anki().deck_names();
 //! let models = ycd.anki().model_names();
 //!
 //! // 3. Configure via indices
-//! ycd.anki().select_deck(0).unwrap();
-//! ycd.anki().select_model(0).unwrap();
+//! ycd.anki().select_deck(0)?;
+//! ycd.anki().select_model(0)?;
 //!
 //! // Map fields by index
 //! ycd.anki().set_field_mappings(&[
 //!     FieldIndex::Term(0),
 //!     FieldIndex::Reading(2),
 //!     FieldIndex::Definition(3),
-//! ]).unwrap();
+//! ])?;
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::{
@@ -76,13 +85,9 @@ use std::sync::Arc;
 
 #[derive(thiserror::Error, Debug)]
 pub enum DisplayAnkiError {
-    #[error("[{}]", 
-        error_helpers::fmterr_module(vec!["error", "display-anki", "profile"]))
-    ]
+    #[error("profile error: {0}")]
     Profile(#[from] ProfileError),
-    #[error("[{}]", 
-        error_helpers::fmterr_module(vec!["error", "display-anki", "database"]))
-    ]
+    #[error("database error: {0}")]
     Database(String),
     #[error("AnkiConnect error: {0}")]
     AnkiConnect(#[from] anki_direct::error::AnkiError),
@@ -98,7 +103,7 @@ pub enum DisplayAnkiError {
     NoModelsFound,
     #[error("No Anki Decks found. Please create at least one Deck in Anki.")]
     NoDecksFound,
-    #[error("[anki-fields]")]
+    #[error("anki fields error: {0}")]
     AnkiFields(#[from] AnkiFieldsError),
     #[error("custom anki error: {0}")]
     Custom(String),
@@ -449,6 +454,32 @@ impl DisplayAnki {
             .get_selected_model(model_idx)
             .map(|(_, details)| details.fields.clone())
             .unwrap_or_default()
+    }
+
+    /// Selects an Anki deck by name for the current profile.
+    pub fn select_deck_by_name(&self, deck_name: &str) -> Result<(), DisplayAnkiError> {
+        let deck_idx = {
+            let global_opts = self.options.read();
+            let global_anki = global_opts.anki().read();
+            let (idx, _, _) = global_anki
+                .find_deck_by_name(deck_name)
+                .map_err(|_| DisplayAnkiError::DeckNotFound(deck_name.to_string()))?;
+            idx
+        };
+        self.select_deck(deck_idx)
+    }
+
+    /// Selects an Anki note model by name for the current profile.
+    pub fn select_model_by_name(&self, model_name: &str) -> Result<(), DisplayAnkiError> {
+        let model_idx = {
+            let global_opts = self.options.read();
+            let global_anki = global_opts.anki().read();
+            let (idx, _, _) = global_anki
+                .find_model_by_name(model_name)
+                .map_err(|_| DisplayAnkiError::ModelNotFound(model_name.to_string()))?;
+            idx
+        };
+        self.select_model(model_idx)
     }
 
     /// Selects an Anki deck by its index for the current profile.
@@ -1122,7 +1153,7 @@ impl DisplayAnki {
             .collect();
         note_builder.tags(merged_tags);
 
-        let mut note = note_builder.build(None)?;
+        let mut note = note_builder.build()?;
         if opts.allow_duplicates {
             note.set_allow_duplicate(true);
         }
@@ -1609,7 +1640,7 @@ mod displayanki {
                 assert!(!map.is_empty());
                 // if you dbg map here it works
             }
-            ycd.update_options().unwrap();
+            ycd.save_settings().unwrap();
         }
         // this dbg is empty
         {

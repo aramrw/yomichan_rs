@@ -15,7 +15,7 @@ deinflector = { version = "0.0.13", path = "../deinflector" }
 yomichan_importer = { version = "0.0.3", path = "../importer", features = ["full", "trace"] }
 anki_direct = { version = "0.1.1", path = "../anki_direct", features = [
 	"cache",
-] }
+], optional = true }
 yomichanrs_audio = { version = "0.1.0", path = "../yomichanrs_audio", optional = true }
 
 serde = { version = "1.0", features = ["rc"] }
@@ -69,8 +69,7 @@ harness = false
 # https://www.reddit.com/r/rust/comments/gaeiwm/how_to_optionally_run_certain_tests/
 [features]
 default = []
-rayon = []
-anki = []
+anki = ["dep:anki_direct"]
 audio = ["dep:yomichanrs_audio"]
 # tracing is now mandatory
 pprof = ["dep:pprof"]
@@ -78,13 +77,3 @@ pprof = ["dep:pprof"]
 # pprof is linux/macos only
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 pprof = { version = "0.13", features = ["flamegraph"], optional = true }
-
-[profile.release]
-opt-level = 3
-
-# compiles the test with --release
-[profile.test]
-inherits = "release"
-
-# [net]
-# git-fetch-with-cli = true

@@ -1,31 +1,25 @@
-use std::ops::Deref;
-use std::ops::DerefMut;
-
-// #[cfg(feature = "anki")]
-// use crate::anki::core::DisplayAnki;
+#[cfg(feature = "anki")]
+use std::ops::{Deref, DerefMut};
 
 use crate::backend::Backend;
 use crate::Ptr;
 use crate::Yomichan;
+#[cfg(feature = "anki")]
 use anki_direct::decks::DeckConfig;
+#[cfg(feature = "anki")]
 use anki_direct::model::FullModelDetails;
 use better_default::Default;
-use derive_more::derive::Deref;
-use derive_more::derive::DerefMut;
-use derive_more::derive::From;
-use getset::Getters;
-use getset::MutGetters;
-use getset::Setters;
+#[cfg(feature = "anki")]
+use derive_more::derive::{Deref, DerefMut, From};
+use getset::{Getters, MutGetters, Setters};
 use indexmap::IndexMap;
-use native_model::native_model;
-use native_model::Model;
 use serde::{Deserialize, Serialize};
-use url::form_urlencoded::Target;
 
 use crate::translator::{core::FindTermsMode, types::FindTermsSortOrder};
 
 /// Global application-level options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GlobalOptions {
     /// Database-related global options.
     pub database: GlobalDatabaseOptions,
@@ -33,6 +27,7 @@ pub struct GlobalOptions {
 
 /// Global database-related options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GlobalDatabaseOptions {
     /// Whether prefix wildcards are supported in database queries.
     pub prefix_wildcards_supported: bool,
@@ -42,15 +37,10 @@ pub struct GlobalDatabaseOptions {
 ///
 /// This struct holds all global configuration options for the Yomichan application,
 /// including user profiles, current profile selection, and global Anki settings.
-#[native_model(
-    id = 20,
-    version = 2,
-    from = YomichanOptionsV1,
-    with = native_model::postcard_1_0::PostCard
-)]
 #[derive(
     Clone, Debug, PartialEq, Serialize, Deserialize, Default, Getters, MutGetters, Setters,
 )]
+#[serde(default)]
 #[getset(get = "pub", get_mut = "pub", set = "pub")]
 pub struct YomichanOptions {
     id: String,
@@ -64,7 +54,12 @@ pub struct YomichanOptions {
     /// Global application-level options.
     pub global: GlobalOptions,
     /// Global Anki-related options, shared across all profiles.
+    #[cfg(feature = "anki")]
     pub anki: Ptr<GlobalAnkiOptions>,
+    /// Preserved raw Anki options JSON when compiled without the `anki` feature.
+    #[cfg(not(feature = "anki"))]
+    #[getset(skip)]
+    pub(crate) anki: serde_json::Value,
 }
 
 impl Yomichan {
@@ -74,7 +69,7 @@ impl Yomichan {
     }
 
     /// Read-only access to the currently active profile.
-    pub fn with_profile<F, R>(&self, f: F) -> ProfileResult<R>
+    pub fn with_profile<F, R>(&self, f: F) -> Result<R, crate::YomichanError>
     where
         F: FnOnce(&YomichanProfile) -> R,
     {
@@ -85,7 +80,7 @@ impl Yomichan {
     }
 
     /// Mutably accesses the currently active profile.
-    pub fn with_profile_mut<F, R>(&self, f: F) -> ProfileResult<R>
+    pub fn with_profile_mut<F, R>(&self, f: F) -> Result<R, crate::YomichanError>
     where
         F: FnOnce(&mut YomichanProfile) -> R,
     {
@@ -101,21 +96,65 @@ impl YomichanOptions {
     ///
     /// This includes a default profile named "Default" and default global Anki options.
     pub fn new() -> Self {
+        #[cfg(feature = "anki")]
         let global_anki_options = Ptr::new(GlobalAnkiOptions::default());
+        #[cfg(feature = "anki")]
+        let default_profile = YomichanProfile::new("Default".to_string(), &global_anki_options);
+        #[cfg(not(feature = "anki"))]
+        let default_profile = YomichanProfile::with_name("Default".to_string());
+
         Self {
             id: "global_user_options".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            profiles: IndexMap::from_iter([(
-                "Default".into(),
-                Ptr::new(YomichanProfile::new(
-                    "Default".to_string(),
-                    &global_anki_options,
-                )),
-            )]),
+            profiles: IndexMap::from_iter([("Default".into(), Ptr::new(default_profile))]),
             current_profile: 0,
             global: GlobalOptions::default(),
+            #[cfg(feature = "anki")]
             anki: global_anki_options,
+            #[cfg(not(feature = "anki"))]
+            anki: serde_json::Value::Null,
         }
+    }
+
+    #[cfg(not(feature = "anki"))]
+    pub(crate) fn set_anki_json(&mut self, val: serde_json::Value) {
+        self.anki = val;
+    }
+
+    /// Serializes `self` as JSON bytes for database settings persistence.
+    pub fn encode_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    /// Decodes a persisted settings blob, supporting both current JSON settings and legacy
+    /// `native_model` (`postcard`) v1/v2 blobs from older `.ycd` databases.
+    pub fn decode_settings_blob(blob: &[u8]) -> Result<Self, String> {
+        let mut opts = if blob
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| b == b'{')
+        {
+            serde_json::from_slice::<Self>(blob)
+                .map_err(|e| format!("Failed to decode JSON settings: {e}"))?
+        } else {
+            crate::settings::legacy_postcard::decode_legacy_options(blob.to_vec())?
+        };
+
+        #[cfg(feature = "anki")]
+        {
+            let shared_anki = opts.anki.clone();
+            for profile_ptr in opts.profiles.values() {
+                profile_ptr.with_ptr_mut(|profile| {
+                    profile
+                        .anki_options_mut()
+                        .set_global_anki_options(shared_anki.clone());
+                });
+            }
+        }
+        let _ = &mut opts;
+
+        Ok(opts)
     }
 
     /// Gets a [Ptr] to the currently selected profile by using [YomichanOptions::current_profile].
@@ -196,7 +235,16 @@ impl YomichanOptions {
             .profiles
             .get("Default")
             .map(|ptr| ptr.read_arc().clone())
-            .unwrap_or_else(|| YomichanProfile::new_default(&self.anki));
+            .unwrap_or_else(|| {
+                #[cfg(feature = "anki")]
+                {
+                    YomichanProfile::new_default(&self.anki)
+                }
+                #[cfg(not(feature = "anki"))]
+                {
+                    YomichanProfile::with_name(name.to_string())
+                }
+            });
 
         let mut new_profile_data = default_profile_data;
         new_profile_data.name = name.to_string();
@@ -258,20 +306,30 @@ pub enum ProfileError {
 /// Profiles allow users to customize various settings, such as dictionary preferences,
 /// scanning behavior, and Anki integration, and switch between them easily.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default, Getters, MutGetters)]
+#[serde(default)]
 pub struct YomichanProfile {
     /// The name of the profile.
     pub name: String,
-    /// A list of conditions that determine when this profile should be automatically activated.
-    pub condition_groups: Vec<ProfileConditionGroup>,
+    // Browser-extension automatic profile switching conditions (unused by core library).
+    // pub condition_groups: Vec<ProfileConditionGroup>,
     /// The specific options configured for this profile.
     #[getset(get = "pub", get_mut = "pub")]
     pub options: ProfileOptions,
 }
 
 impl YomichanProfile {
+    /// Creates a new `YomichanProfile` with the given `name` and default options.
+    pub fn with_name(name: String) -> Self {
+        Self {
+            name,
+            options: ProfileOptions::default(),
+        }
+    }
+
     /// Creates a new `YomichanProfile` with default settings, linked to global Anki options.
     ///
     /// The profile name will be a randomly generated UUID prefix.
+    #[cfg(feature = "anki")]
     pub fn new_default(global_anki_options: &Ptr<GlobalAnkiOptions>) -> Self {
         let mut default = Self::default();
         default.name = uuid::Uuid::new_v4().to_string().chars().take(5).collect();
@@ -284,11 +342,11 @@ impl YomichanProfile {
     /// # Arguments
     /// * `name` - The name for the new profile.
     /// * `global_anki_options` - A pointer to the global Anki options to associate with this profile.
+    #[cfg(feature = "anki")]
     pub fn new(name: String, global_anki_options: &Ptr<GlobalAnkiOptions>) -> Self {
         Self {
             name,
             options: ProfileOptions::new_default(global_anki_options.clone()),
-            ..Default::default()
         }
     }
 
@@ -327,31 +385,24 @@ impl YomichanProfile {
     }
 
     /// Returns a reference to the Anki options for this profile.
+    #[cfg(feature = "anki")]
     pub fn anki_options(&self) -> &AnkiOptions {
         &self.options().anki
     }
 
     /// Returns a mutable reference to the Anki options for this profile.
+    #[cfg(feature = "anki")]
     pub fn anki_options_mut(&mut self) -> &mut AnkiOptions {
         &mut self.options_mut().anki
     }
 }
 
-/// A group of conditions that must all be met for a profile to be activated.
+/* Browser-extension-only profile condition types (unused by core library; kept for future reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProfileConditionGroup {
-    /// The list of individual conditions within this group.
     pub conditions: Vec<ProfileCondition>,
 }
 
-/// Defines the type of condition used for profile activation.
-///
-/// Profile usage conditions are used to automatically select certain profiles based on context.
-/// For example, different profiles can be used, depending on the nested level of the popup,
-/// or based on the website's URL. Conditions are organized into groups corresponding to the
-/// order in which they are checked. If all of the conditions in any group of a profile are met,
-/// then that profile will be used for that context. If no conditions are specified, the profile
-/// will only be used if it is selected as the default profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum ProfileConditionType {
     #[default]
@@ -361,41 +412,44 @@ pub enum ProfileConditionType {
     Flags,
 }
 
-/// A single condition used to determine if a profile should be activated.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProfileCondition {
-    /// The type of condition to evaluate.
     pub condition_type: ProfileConditionType,
-    /// The operator to use for evaluation (e.g., "equals", "contains").
     pub operator: String,
-    /// The value to compare against.
     pub value: String,
 }
+*/
 
 /// A struct used for managing Profiles
 ///
 /// # Usage
 /// Can be used for seperating profiles by language or user
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize, Default, Getters, MutGetters)]
+#[serde(default)]
 #[getset(get = "pub", get_mut = "pub")]
 pub struct ProfileOptions {
     #[getset(get = "pub", get_mut = "pub")]
     pub general: GeneralOptions,
-    pub popup_window: PopupWindowOptions,
-    /// should be moved to [crate::audio]
+    // pub popup_window: PopupWindowOptions,
+    /// Options for audio playback and term audio resolution.
     pub audio: AudioOptions,
     pub scanning: ScanningOptions,
     pub translation: TranslationOptions,
     #[getset(get = "pub", get_mut = "pub")]
     pub dictionaries: IndexMap<String, DictionaryOptions>,
-    pub parsing: ParsingOptions,
+    // pub parsing: ParsingOptions,
+    #[cfg(feature = "anki")]
     pub anki: AnkiOptions,
-    pub sentence_parsing: SentenceParsingOptions,
-    pub inputs: InputsOptions,
-    pub clipboard: ClipboardOptions,
-    pub accessibility: AccessibilityOptions,
+    #[cfg(not(feature = "anki"))]
+    #[getset(skip)]
+    pub(crate) anki: serde_json::Value,
+    // pub sentence_parsing: SentenceParsingOptions,
+    // pub inputs: InputsOptions,
+    // pub clipboard: ClipboardOptions,
+    // pub accessibility: AccessibilityOptions,
 }
 impl ProfileOptions {
+    #[cfg(feature = "anki")]
     fn new_default(global_anki_options: Ptr<GlobalAnkiOptions>) -> Self {
         let mut default = Self::default();
         let anki_opts = &mut default.anki;
@@ -408,8 +462,7 @@ impl ProfileOptions {
     }
     /// Updates the current dictionary and returns the previous one
     pub fn set_main_dictionary(&mut self, new: String) -> String {
-        let old = self.general.main_dictionary.as_mut_string();
-        std::mem::replace(old, new)
+        std::mem::replace(&mut self.general.main_dictionary, new)
     }
     /// Reorders `self.dictionaries` so keys in `ordered_names` come first in the
     /// given order (deduplicating duplicates; inserting a disabled default entry if
@@ -438,7 +491,7 @@ impl ProfileOptions {
 }
 impl YomichanProfile {
     /// Gets the main dictionary for this [YomichanProfile]
-    pub fn get_main_dictionary(&self) -> &str {
+    pub fn main_dictionary(&self) -> &str {
         self.options.main_dictionary()
     }
     /// Updates the main dictionary and returns the previous one
@@ -460,8 +513,9 @@ impl YomichanProfile {
 
 /// General application settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GeneralOptions {
-    /// Whether the extension is enabled.
+    /// Whether the profile is enabled.
     pub enable: bool,
     /// The primary language for text processing (e.g., "ja" for Japanese).
     pub language: String,
@@ -473,110 +527,67 @@ pub struct GeneralOptions {
     pub debug_info: bool,
     /// The maximum number of results to display.
     pub max_results: u8,
-    /// Whether to show advanced settings.
-    pub show_advanced: bool,
-    /// The font family to use for displaying text.
-    pub font_family: String,
-    /// The font size for displaying text.
-    pub font_size: u8,
-    /// The line height for displaying text.
-    pub line_height: String,
-    /// The display mode for the popup window.
-    pub popup_display_mode: PopupDisplayMode,
-    /// The width of the popup window.
-    pub popup_width: u8,
-    /// The height of the popup window.
-    pub popup_height: u8,
-    /// The horizontal offset of the popup window.
-    pub popup_horizontal_offset: u8,
-    /// The vertical offset of the popup window.
-    pub popup_vertical_offset: u8,
-    /// The second horizontal offset of the popup window.
-    pub popup_horizontal_offset2: u8,
-    /// The second vertical offset of the popup window.
-    pub popup_vertical_offset2: u8,
-    /// The horizontal text position within the popup.
-    pub popup_horizontal_text_position: PopupHorizontalTextPosition,
-    /// The vertical text position within the popup.
-    pub popup_vertical_text_position: PopupVerticalTextPosition,
-    /// The scaling factor for the popup window.
-    pub popup_scaling_factor: u8,
-    /// Whether the popup scales relative to page zoom.
-    pub popup_scale_relative_to_page_zoom: bool,
-    /// Whether the popup scales relative to the visual viewport.
-    pub popup_scale_relative_to_visual_viewport: bool,
-    /// Whether to show a guide.
-    pub show_guide: bool,
-    /// Whether to enable context menu scan selected.
-    pub enable_context_menu_scan_selected: bool,
-    /// Whether to compact tags.
-    pub compact_tags: bool,
-    /// Whether to compact glossaries.
-    pub compact_glossaries: bool,
     /// The name of the main dictionary to use.
     pub main_dictionary: String,
-    /// The theme of the popup.
-    pub popup_theme: PopupTheme,
-    /// The outer theme of the popup.
-    pub popup_outer_theme: PopupShadow,
-    /// Custom CSS for the popup.
-    pub custom_popup_css: String,
-    /// Custom outer CSS for the popup.
-    pub custom_popup_outer_css: String,
-    /// Whether to enable Wanakana (Japanese text conversion).
-    pub enable_wanakana: bool,
-    /// Whether to show pitch accent downstep notation.
-    pub show_pitch_accent_downstep_notation: bool,
-    /// Whether to show pitch accent position notation.
-    pub show_pitch_accent_position_notation: bool,
-    /// Whether to show the pitch accent graph.
-    pub show_pitch_accent_graph: bool,
-    /// Whether to show iframe popups in the root frame.
-    pub show_iframe_popups_in_root_frame: bool,
-    /// Whether to use a secure popup frame URL.
-    pub use_secure_popup_frame_url: bool,
-    /// Whether to use popup shadow DOM.
-    pub use_popup_shadow_dom: bool,
-    /// Whether to use a popup window.
-    pub use_popup_window: bool,
-    /// The current indicator mode for the popup.
-    pub popup_current_indicator_mode: PopupCurrentIndicatorMode,
-    /// The visibility of the popup action bar.
-    pub popup_action_bar_visibility: PopupActionBarVisibility,
-    /// The location of the popup action bar.
-    pub popup_action_bar_location: PopupActionBarLocation,
-    /// The display style for frequency information.
-    pub frequency_display_mode: FrequencyDisplayStyle,
-    /// The display style for terms.
-    pub term_display_mode: TermDisplayStyle,
     /// The dictionary to sort frequency by.
     pub sort_frequency_dictionary: Option<String>,
     /// The order to sort frequency by.
     pub sort_frequency_dictionary_order: FindTermsSortOrder,
-    /// Whether the search header is sticky.
+    /* Browser-extension-only popup/display fields (kept commented out for future reference):
+    pub show_advanced: bool,
+    pub font_family: String,
+    pub font_size: u8,
+    pub line_height: String,
+    pub popup_display_mode: PopupDisplayMode,
+    pub popup_width: u8,
+    pub popup_height: u8,
+    pub popup_horizontal_offset: u8,
+    pub popup_vertical_offset: u8,
+    pub popup_horizontal_offset2: u8,
+    pub popup_vertical_offset2: u8,
+    pub popup_horizontal_text_position: PopupHorizontalTextPosition,
+    pub popup_vertical_text_position: PopupVerticalTextPosition,
+    pub popup_scaling_factor: u8,
+    pub popup_scale_relative_to_page_zoom: bool,
+    pub popup_scale_relative_to_visual_viewport: bool,
+    pub show_guide: bool,
+    pub enable_context_menu_scan_selected: bool,
+    pub compact_tags: bool,
+    pub compact_glossaries: bool,
+    pub popup_theme: PopupTheme,
+    pub popup_outer_theme: PopupShadow,
+    pub custom_popup_css: String,
+    pub custom_popup_outer_css: String,
+    pub enable_wanakana: bool,
+    pub show_pitch_accent_downstep_notation: bool,
+    pub show_pitch_accent_position_notation: bool,
+    pub show_pitch_accent_graph: bool,
+    pub show_iframe_popups_in_root_frame: bool,
+    pub use_secure_popup_frame_url: bool,
+    pub use_popup_shadow_dom: bool,
+    pub use_popup_window: bool,
+    pub popup_current_indicator_mode: PopupCurrentIndicatorMode,
+    pub popup_action_bar_visibility: PopupActionBarVisibility,
+    pub popup_action_bar_location: PopupActionBarLocation,
+    pub frequency_display_mode: FrequencyDisplayStyle,
+    pub term_display_mode: TermDisplayStyle,
     pub sticky_search_header: bool,
+    */
 }
 
-/// Options for the popup window behavior.
+/* Browser-extension-only popup window options (kept commented out for future reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PopupWindowOptions {
-    /// The width of the popup window.
     pub width: u8,
-    /// The height of the popup window.
     pub height: u8,
-    /// The left position of the popup window.
     pub left: u8,
-    /// The top position of the popup window.
     pub top: u8,
-    /// Whether to use the left position.
     pub use_left: bool,
-    /// Whether to use the top position.
     pub use_top: bool,
-    /// The type of popup window.
     pub window_type: PopupWindowType,
-    /// The state of the popup window.
     pub window_state: PopupWindowState,
 }
+*/
 
 /// Fallback sound played when no term audio is available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -590,6 +601,7 @@ pub enum AudioFallbackSoundType {
 
 /// Options for audio playback and term audio resolution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AudioOptions {
     /// Whether audio playback is enabled.
     #[default(true)]
@@ -610,6 +622,7 @@ pub struct AudioOptions {
 
 /// Options for a single audio source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AudioSourceOptions {
     /// The type of audio source (e.g., LanguagePod101, Custom, CustomJson).
     pub audio_source_type: AudioSourceType,
@@ -619,270 +632,83 @@ pub struct AudioSourceOptions {
     pub voice: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct AudioOptionsV1 {
-    pub enabled: bool,
-    pub volume: u8,
-    pub auto_play: bool,
-    pub sources: Vec<AudioSourceOptions>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct ProfileOptionsV1 {
-    pub general: GeneralOptions,
-    pub popup_window: PopupWindowOptions,
-    pub audio: AudioOptionsV1,
-    pub scanning: ScanningOptions,
-    pub translation: TranslationOptions,
-    pub dictionaries: IndexMap<String, DictionaryOptions>,
-    pub parsing: ParsingOptions,
-    pub anki: AnkiOptions,
-    pub sentence_parsing: SentenceParsingOptions,
-    pub inputs: InputsOptions,
-    pub clipboard: ClipboardOptions,
-    pub accessibility: AccessibilityOptions,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct YomichanProfileV1 {
-    pub name: String,
-    pub condition_groups: Vec<ProfileConditionGroup>,
-    pub options: ProfileOptionsV1,
-}
-
-#[native_model(id = 20, version = 1, with = native_model::postcard_1_0::PostCard)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct YomichanOptionsV1 {
-    id: String,
-    pub version: String,
-    pub profiles: IndexMap<String, Ptr<YomichanProfileV1>>,
-    pub current_profile: usize,
-    pub global: GlobalOptions,
-    pub anki: Ptr<GlobalAnkiOptions>,
-}
-
-impl From<YomichanOptionsV1> for YomichanOptions {
-    fn from(v1: YomichanOptionsV1) -> Self {
-        let profiles = v1
-            .profiles
-            .into_iter()
-            .map(|(k, ptr)| {
-                let p1 = ptr.read_arc().clone();
-                let upgraded_audio = if !p1.options.audio.enabled
-                    && p1.options.audio.volume == 0
-                    && !p1.options.audio.auto_play
-                    && p1.options.audio.sources.is_empty()
-                {
-                    AudioOptions::default()
-                } else {
-                    AudioOptions {
-                        enabled: p1.options.audio.enabled,
-                        volume: p1.options.audio.volume,
-                        auto_play: p1.options.audio.auto_play,
-                        fallback_sound_type: AudioFallbackSoundType::default(),
-                        sources: p1.options.audio.sources,
-                        enable_default_audio_sources: true,
-                    }
-                };
-                let p2 = YomichanProfile {
-                    name: p1.name,
-                    condition_groups: p1.condition_groups,
-                    options: ProfileOptions {
-                        general: p1.options.general,
-                        popup_window: p1.options.popup_window,
-                        audio: upgraded_audio,
-                        scanning: p1.options.scanning,
-                        translation: p1.options.translation,
-                        dictionaries: p1.options.dictionaries,
-                        parsing: p1.options.parsing,
-                        anki: p1.options.anki,
-                        sentence_parsing: p1.options.sentence_parsing,
-                        inputs: p1.options.inputs,
-                        clipboard: p1.options.clipboard,
-                        accessibility: p1.options.accessibility,
-                    },
-                };
-                (k, Ptr::new(p2))
-            })
-            .collect();
-
-        Self {
-            id: v1.id,
-            version: v1.version,
-            profiles,
-            current_profile: v1.current_profile,
-            global: v1.global,
-            anki: v1.anki,
-        }
-    }
-}
-
-impl From<YomichanOptions> for YomichanOptionsV1 {
-    fn from(v2: YomichanOptions) -> Self {
-        let profiles = v2
-            .profiles
-            .into_iter()
-            .map(|(k, ptr)| {
-                let p2 = ptr.read_arc().clone();
-                let p1 = YomichanProfileV1 {
-                    name: p2.name,
-                    condition_groups: p2.condition_groups,
-                    options: ProfileOptionsV1 {
-                        general: p2.options.general,
-                        popup_window: p2.options.popup_window,
-                        audio: AudioOptionsV1 {
-                            enabled: p2.options.audio.enabled,
-                            volume: p2.options.audio.volume,
-                            auto_play: p2.options.audio.auto_play,
-                            sources: p2.options.audio.sources,
-                        },
-                        scanning: p2.options.scanning,
-                        translation: p2.options.translation,
-                        dictionaries: p2.options.dictionaries,
-                        parsing: p2.options.parsing,
-                        anki: p2.options.anki,
-                        sentence_parsing: p2.options.sentence_parsing,
-                        inputs: p2.options.inputs,
-                        clipboard: p2.options.clipboard,
-                        accessibility: p2.options.accessibility,
-                    },
-                };
-                (k, Ptr::new(p1))
-            })
-            .collect();
-
-        Self {
-            id: v2.id,
-            version: v2.version,
-            profiles,
-            current_profile: v2.current_profile,
-            global: v2.global,
-            anki: v2.anki,
-        }
-    }
-}
-
 /// Options for text scanning behavior.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ScanningOptions {
-    /// A list of scanning input configurations.
-    pub inputs: Vec<ScanningInput>,
-    /// Options for preventing middle mouse button actions.
-    pub prevent_middle_mouse: ScanningPreventMiddleMouseOptions,
-    /// Whether touch input scanning is enabled.
-    pub touch_input_enabled: bool,
-    /// Whether pointer events scanning is enabled.
-    pub pointer_events_enabled: bool,
-    /// Whether to select text during scanning.
-    pub select_text: bool,
-    /// Whether to scan alphanumeric characters.
+    /// Whether to scan alphanumeric characters (if `false`, non-Japanese characters are stripped during lookup).
     pub alphanumeric: bool,
-    /// Whether to automatically hide results after a delay.
+    /* Browser-extension-only scanning fields (kept commented out for future reference):
+    pub inputs: Vec<ScanningInput>,
+    pub prevent_middle_mouse: ScanningPreventMiddleMouseOptions,
+    pub touch_input_enabled: bool,
+    pub pointer_events_enabled: bool,
+    pub select_text: bool,
     pub auto_hide_results: bool,
-    /// The delay before scanning (in milliseconds).
     pub delay: u8,
-    /// The delay before hiding results (in milliseconds).
     pub hide_delay: u8,
-    /// The maximum length of text to scan.
     pub length: u8,
-    /// Whether to perform a deep DOM scan.
     pub deep_dom_scan: bool,
-    /// The maximum nesting depth for popup windows.
     pub popup_nesting_max_depth: u8,
-    /// Whether to enable popup search.
     pub enable_popup_search: bool,
-    /// Whether to enable scanning on popup expressions.
     pub enable_on_popup_expressions: bool,
-    /// Whether to enable scanning on search pages.
     pub enable_on_search_page: bool,
-    /// Whether to enable search tags.
     pub enable_search_tags: bool,
-    /// Whether to use layout-aware scanning.
     pub layout_aware_scan: bool,
-    /// Whether to use prefix matching for terms.
     pub match_type_prefix: bool,
-    /// Whether to hide the popup when the cursor exits.
     pub hide_popup_on_cursor_exit: bool,
-    /// The delay before hiding the popup on cursor exit (in milliseconds).
     pub hide_popup_on_cursor_exit_delay: u8,
-    /// Whether to normalize CSS zoom.
     pub normalize_css_zoom: bool,
-    /// Whether to scan alt text.
     pub scan_alt_text: bool,
+    */
 }
 
-/// Configuration for a single scanning input.
+/* Browser-extension-only scanning input types (kept commented out for future reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ScanningInput {
-    /// Include pattern for scanning.
     pub include: String,
-    /// Exclude pattern for scanning.
     pub exclude: String,
-    /// Types of input to consider for scanning.
     pub types: ScanningInputTypes,
-    /// Additional options for this scanning input.
     pub options: ScanningInputOptions,
 }
 
-/// Specifies which input types trigger scanning.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ScanningInputTypes {
-    /// Whether mouse input triggers scanning.
     pub mouse: bool,
-    /// Whether touch input triggers scanning.
     pub touch: bool,
-    /// Whether pen input triggers scanning.
     pub pen: bool,
 }
 
-/// Additional options for scanning inputs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ScanningInputOptions {
-    /// Whether to show advanced options for this input.
     pub show_advanced: bool,
-    /// Whether to search for terms.
     pub search_terms: bool,
-    /// Whether to search for kanji.
     pub search_kanji: bool,
-    /// Whether to scan on touch move events.
     pub scan_on_touch_move: bool,
-    /// Whether to scan on touch press events.
     pub scan_on_touch_press: bool,
-    /// Whether to scan on touch release events.
     pub scan_on_touch_release: bool,
-    /// Whether to scan on touch tap events.
     pub scan_on_touch_tap: bool,
-    /// Whether to scan on pen move events.
     pub scan_on_pen_move: bool,
-    /// Whether to scan on pen hover events.
     pub scan_on_pen_hover: bool,
-    /// Whether to scan on pen release hover events.
     pub scan_on_pen_release_hover: bool,
-    /// Whether to scan on pen press events.
     pub scan_on_pen_press: bool,
-    /// Whether to scan on pen release events.
     pub scan_on_pen_release: bool,
-    /// Whether to prevent touch scrolling.
     pub prevent_touch_scrolling: bool,
-    /// Whether to prevent pen scrolling.
     pub prevent_pen_scrolling: bool,
 }
 
-/// Options for preventing middle mouse button actions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ScanningPreventMiddleMouseOptions {
-    /// Prevent on web pages.
     pub on_web_pages: bool,
-    /// Prevent on popup pages.
     pub on_popup_pages: bool,
-    /// Prevent on search pages.
     pub on_search_pages: bool,
-    /// Prevent on search query.
     pub on_search_query: bool,
 }
+*/
 
 /// Options for text translation and transformation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct TranslationOptions {
     /// Whether to convert half-width characters.
     pub convert_half_width_characters: TranslationConvertType,
@@ -917,6 +743,7 @@ pub enum SearchResolution {
 
 /// Options for text replacements during translation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct TranslationTextReplacementOptions {
     /// Whether to search the original text.
     pub search_original: bool,
@@ -926,6 +753,7 @@ pub struct TranslationTextReplacementOptions {
 
 /// A single text replacement rule.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct TranslationTextReplacementGroup {
     /// The pattern to search for.
     pub pattern: String,
@@ -937,6 +765,7 @@ pub struct TranslationTextReplacementGroup {
 
 /// Options specific to a single dictionary.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DictionaryOptions {
     /// The title of the dictionary.
     pub name: String,
@@ -1012,28 +841,26 @@ impl DictionaryOptions {
     }
 }
 
-/// Options for text parsing and tokenization.
+/* Browser-extension-only parsing options (kept commented out for future reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ParsingOptions {
-    /// Whether to enable the scanning parser.
     pub enable_scanning_parser: bool,
-    /// Whether to enable the MeCab parser.
     pub enable_mecab_parser: bool,
-    /// The currently selected parser (e.g., "MeCab", "Scanning").
     pub selected_parser: Option<String>,
-    /// Whether to add spacing between terms.
     pub term_spacing: bool,
-    /// The reading mode for parsed text (e.g., Hiragana, Katakana).
     pub reading_mode: ParsingReadingMode,
 }
+*/
 
 /// A map for caching discovered Anki decks.
 ///
 /// This struct stores a collection of `DeckConfig` objects, indexed by their names,
 /// and keeps track of the currently selected deck.
+#[cfg(feature = "anki")]
 #[derive(
     Clone, Serialize, Deserialize, Debug, PartialEq, Default, Setters, Getters, MutGetters,
 )]
+#[serde(default)]
 #[getset(get = "pub", set = "pub", get_mut = "pub")]
 pub struct DecksMap {
     /// The underlying map storing deck configurations.
@@ -1042,12 +869,14 @@ pub struct DecksMap {
     selected: usize,
 }
 
+#[cfg(feature = "anki")]
 impl From<IndexMap<String, Option<DeckConfig>>> for DecksMap {
     fn from(map: IndexMap<String, Option<DeckConfig>>) -> Self {
         Self { map, selected: 0 }
     }
 }
 
+#[cfg(feature = "anki")]
 impl DecksMap {
     /// Returns the currently selected `DeckConfig`.
     ///
@@ -1061,6 +890,7 @@ impl DecksMap {
     }
 }
 
+#[cfg(feature = "anki")]
 impl Deref for DecksMap {
     type Target = IndexMap<String, Option<DeckConfig>>;
     fn deref(&self) -> &Self::Target {
@@ -1068,6 +898,7 @@ impl Deref for DecksMap {
     }
 }
 
+#[cfg(feature = "anki")]
 impl DerefMut for DecksMap {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.map
@@ -1075,6 +906,7 @@ impl DerefMut for DecksMap {
 }
 
 /// Represents a specific field type within an Anki note.
+#[cfg(feature = "anki")]
 #[derive(Clone, Copy, Debug)]
 pub enum AnkiField {
     Term,
@@ -1088,6 +920,7 @@ pub enum AnkiField {
 }
 
 /// Represents an index mapping for an Anki field.
+#[cfg(feature = "anki")]
 #[derive(Clone, Copy, Debug)]
 pub enum FieldIndex {
     Term(usize),
@@ -1101,6 +934,7 @@ pub enum FieldIndex {
 }
 
 /// Defines Anki field types that correspond to a [DictionaryTermEntry] for making notes.
+#[cfg(feature = "anki")]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AnkiTermFieldType {
     Term(String),
@@ -1113,6 +947,7 @@ pub enum AnkiTermFieldType {
     Frequency(String),
 }
 
+#[cfg(feature = "anki")]
 impl AnkiTermFieldType {
     /// Returns the target Anki field name for this mapping.
     pub fn field_name(&self) -> &str {
@@ -1228,6 +1063,7 @@ impl AnkiTermFieldType {
 ///
 /// This struct stores a collection of `FullModelDetails` objects, indexed by their names,
 /// and keeps track of the currently selected model.
+#[cfg(feature = "anki")]
 #[derive(
     Clone,
     Serialize,
@@ -1242,6 +1078,7 @@ impl AnkiTermFieldType {
     From,
     DerefMut,
 )]
+#[serde(default)]
 #[getset(get = "pub", set = "pub", get_mut = "pub")]
 pub struct NoteModelsMap {
     /// The underlying map storing note model details.
@@ -1252,6 +1089,7 @@ pub struct NoteModelsMap {
     selected: usize,
 }
 
+#[cfg(feature = "anki")]
 impl NoteModelsMap {
     /// Moves the inner `IndexMap` out of itself and returns it.
     pub fn take_map(self) -> IndexMap<String, FullModelDetails> {
@@ -1270,12 +1108,14 @@ impl NoteModelsMap {
     }
 }
 
+#[cfg(feature = "anki")]
 impl From<IndexMap<String, FullModelDetails>> for NoteModelsMap {
     fn from(map: IndexMap<String, FullModelDetails>) -> Self {
         Self { map, selected: 0 }
     }
 }
 
+#[cfg(feature = "anki")]
 impl<'n> From<(usize, &'n str, &'n FullModelDetails)> for NoteModelNode<'n> {
     fn from(value: (usize, &'n str, &'n FullModelDetails)) -> Self {
         NoteModelNode(value)
@@ -1283,13 +1123,16 @@ impl<'n> From<(usize, &'n str, &'n FullModelDetails)> for NoteModelNode<'n> {
 }
 
 /// A node representing a selected Anki note model.
+#[cfg(feature = "anki")]
 #[derive(Clone, Debug, PartialEq, Getters, Setters, MutGetters, DerefMut, Deref)]
 pub struct NoteModelNode<'n>((usize, &'n str, &'n FullModelDetails));
 
 /// Struct for global Anki options that caches note models and decks from AnkiConnect.
+#[cfg(feature = "anki")]
 #[derive(
     Clone, Debug, Getters, Setters, MutGetters, Serialize, Deserialize, PartialEq, Default,
 )]
+#[serde(default)]
 #[getset(get = "pub", get_mut = "pub")]
 pub struct GlobalAnkiOptions {
     /// A map of available Anki note models.
@@ -1298,6 +1141,7 @@ pub struct GlobalAnkiOptions {
     decks_map: DecksMap,
 }
 
+#[cfg(feature = "anki")]
 impl GlobalAnkiOptions {
     /// Retrieves the selected note model by its index.
     ///
@@ -1373,6 +1217,7 @@ impl GlobalAnkiOptions {
 }
 
 /// Errors that can occur when interacting with Anki fields or models.
+#[cfg(feature = "anki")]
 #[derive(thiserror::Error, Debug)]
 pub enum AnkiFieldsError {
     /// Indicates that Anki fields are uninitialized.
@@ -1403,9 +1248,11 @@ pub enum AnkiFieldsError {
 }
 
 /// Type to cache Anki note creation options.
+#[cfg(feature = "anki")]
 #[derive(
     Clone, Default, Debug, PartialEq, Serialize, Deserialize, Getters, Setters, MutGetters,
 )]
+#[serde(default)]
 #[getset(get = "pub", get_mut = "pub", set = "pub")]
 pub struct AnkiFields {
     /// A vector of `AnkiTermFieldType` that maps term result information to selected model fields.
@@ -1417,9 +1264,11 @@ pub struct AnkiFields {
 }
 
 /// Options for Anki integration.
+#[cfg(feature = "anki")]
 #[derive(
     Clone, Debug, PartialEq, Serialize, Deserialize, Default, Getters, Setters, MutGetters,
 )]
+#[serde(default)]
 #[getset(get = "pub", set = "pub")]
 pub struct AnkiOptions {
     /// Whether Anki integration is enabled.
@@ -1466,7 +1315,9 @@ pub struct AnkiOptions {
 }
 
 /// Options for creating an Anki note.
+#[cfg(feature = "anki")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default, Getters, Setters)]
+#[serde(default)]
 #[getset(get = "pub", set = "pub")]
 pub struct AnkiNoteOptions {
     /// The name of the Anki deck to add the note to.
@@ -1478,7 +1329,9 @@ pub struct AnkiNoteOptions {
 }
 
 /// Options for taking screenshots for Anki cards.
+#[cfg(feature = "anki")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AnkiScreenshotOptions {
     /// The format of the screenshot (PNG or JPEG).
     pub format: AnkiScreenshotFormat,
@@ -1487,121 +1340,70 @@ pub struct AnkiScreenshotOptions {
 }
 
 /// A type alias for an `IndexMap` representing Anki note fields.
+#[cfg(feature = "anki")]
 pub type AnkiNoteFields = IndexMap<String, String>;
 
-/// Options for sentence parsing behavior.
+/* Browser-extension-only sentence parsing, hotkey, clipboard, and accessibility options (kept commented out for future reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct SentenceParsingOptions {
-    /// Adjust how many characters are bidirectionally scanned to form a sentence.
     pub scan_extent: u16,
-    /// The mode for determining sentence termination characters.
     pub termination_character_mode: SentenceTerminationCharacterMode,
-    /// A list of custom sentence termination characters.
     pub termination_characters: Vec<SentenceParsingTerminationCharacterOption>,
 }
 
-/// Options for a single sentence termination character.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct SentenceParsingTerminationCharacterOption {
-    /// Whether this termination character is enabled.
     pub enabled: bool,
-    /// The primary termination character.
     pub character1: String,
-    /// An optional secondary termination character.
     pub character2: Option<String>,
-    /// Whether to include the character at the start of the sentence.
     pub include_character_at_start: bool,
-    /// Whether to include the character at the end of the sentence.
     pub include_character_at_end: bool,
 }
 
-/// Options for input hotkeys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct InputsOptions {
-    /// A list of configured hotkeys.
     pub hotkeys: Vec<InputsHotkeyOptions>,
 }
 
-/// Options for a single input hotkey.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct InputsHotkeyOptions {
-    /// The action performed by the hotkey.
     pub action: String,
-    /// An argument associated with the action.
     pub argument: String,
-    /// The key pressed for the hotkey.
     pub key: Option<String>,
-    /// Modifier keys (e.g., Alt, Ctrl, Shift) that must be held.
     pub modifiers: Vec<InputsHotkeyModifier>,
-    /// The scopes in which the hotkey is active.
     pub scopes: Vec<InputsHotkeyScope>,
-    /// Whether the hotkey is enabled.
     pub enabled: bool,
 }
 
-/// Options for clipboard monitoring and searching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ClipboardOptions {
-    /// Whether background clipboard monitoring is enabled.
     pub enable_background_monitor: bool,
-    /// Whether clipboard monitoring on the search page is enabled.
     pub enable_search_page_monitor: bool,
-    /// Whether to automatically search content from the clipboard.
     pub auto_search_content: bool,
-    /// Limit the number of characters used when searching clipboard text.
     pub maximum_search_length: u16,
 }
 
-/// Options for accessibility features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AccessibilityOptions {
-    /// Whether to force Google Docs HTML rendering.
     pub force_google_docs_html_rendering: bool,
 }
 
-/// Options for preventing middle mouse button actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PreventMiddleMouseOptions {
-    /// Prevent on web pages.
     pub on_web_pages: bool,
-    /// Prevent on popup pages.
     pub on_popup_pages: bool,
-    /// Prevent on search pages.
     pub on_search_pages: bool,
-    /// Prevent on search query.
     pub on_search_query: bool,
 }
 
-/// Change how related results are grouped.
-///
-/// The Primary dictionary option should be assigned to a
-/// dictionary which contains related term information,
-/// and configuring the Secondary dictionaries will allow definitions for the
-/// related terms to be included from other dictionaries.
-///
-/// _Not all dictionaries are able to be selected as the Primary dictionary_.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ResultOutputMode {
-    /// No grouping.
-    ///
-    /// Every definition will be listed as a separate entry.
     Split,
-    /// Group term-reading pairs.
-    ///
-    /// Definitions for the same term with the same reading will be grouped together.
     #[default]
     Group,
-    /// Group related terms.
-    ///
-    /// Related terms that share the same definitions will be grouped together.
     Merge,
 }
 
-/// Change the layout of the popup.
-///
-/// The `Default` mode will position the popup relative to the scanned text.
-/// The `Full Width` mode will anchor the popup to the top or bottom of the screen and
-/// take up the full width of the screen, which can be useful on devices with touch screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupDisplayMode {
     #[default]
@@ -1609,7 +1411,6 @@ pub enum PopupDisplayMode {
     FullWidth,
 }
 
-/// Change where the popup is positioned relative to horizontal text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupHorizontalTextPosition {
     #[default]
@@ -1617,7 +1418,6 @@ pub enum PopupHorizontalTextPosition {
     Above,
 }
 
-/// Change where the popup is positioned relative to vertical text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupVerticalTextPosition {
     #[default]
@@ -1627,7 +1427,6 @@ pub enum PopupVerticalTextPosition {
     Right,
 }
 
-/// Adjust the main style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupTheme {
     Light,
@@ -1636,7 +1435,6 @@ pub enum PopupTheme {
     System,
 }
 
-/// Control when the action bar is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupActionBarVisibility {
     #[default]
@@ -1644,7 +1442,6 @@ pub enum PopupActionBarVisibility {
     Always,
 }
 
-/// Control where the action bar is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupActionBarLocation {
     #[default]
@@ -1654,18 +1451,14 @@ pub enum PopupActionBarLocation {
     Left,
 }
 
-/// Adjust the shadow style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupShadow {
-    /// Casts no shadow.
     Light,
     #[default]
-    /// Casts a white shadow.
     Dark,
     System,
 }
 
-/// Change how the selected definition entry is visually indicated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupCurrentIndicatorMode {
     None,
@@ -1678,7 +1471,6 @@ pub enum PopupCurrentIndicatorMode {
     DotRight,
 }
 
-/// Change how frequency information is presented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FrequencyDisplayStyle {
     Tags,
@@ -1690,7 +1482,6 @@ pub enum FrequencyDisplayStyle {
     List,
 }
 
-/// Change how terms and their readings are displayed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TermDisplayStyle {
     #[default]
@@ -1700,17 +1491,6 @@ pub enum TermDisplayStyle {
     TermOnly,
 }
 
-/// Frequency sorting mode.
-///
-/// Dictionary frequency data can be represented in one of two ways:
-///
-/// `Occurrence`-based, where the frequency corresponds to a number of occurrences.
-/// - Large values indicate a more common term.
-///
-/// `Rank`-based, where the frequency value corresponds to a ranking index.
-/// - Smaller values indicate a more common term.
-///
-/// _`Occurrence`-based frequency dictionaries are highly discouraged, do not use them!!_
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortFrequencyDictionaryOrder {
     Occurance,
@@ -1718,7 +1498,6 @@ pub enum SortFrequencyDictionaryOrder {
     Rank,
 }
 
-/// Change the appearance of the window type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupWindowType {
     Normal,
@@ -1726,7 +1505,6 @@ pub enum PopupWindowType {
     Popup,
 }
 
-/// Change the state of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PopupWindowState {
     #[default]
@@ -1734,14 +1512,15 @@ pub enum PopupWindowState {
     Maximized,
     Fullscreen,
 }
+*/
 
 /// When searching for audio, the sources are checked in order until the first valid source is found.
 /// This allows for selecting a fallback source if the first choice is not available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AudioSourceType {
-    #[default]
     #[serde(alias = "jpod101")]
     Jpod101,
+    #[default]
     #[serde(alias = "Jpod101Alternate", alias = "language-pod-101")]
     LanguagePod101,
     #[serde(alias = "jisho")]
@@ -1798,7 +1577,7 @@ pub enum DictionaryDefinitionsCollapsible {
     ForceExpanded,
 }
 
-/// Change what type of furigana is displayed for parsed text.
+/* Browser-extension-only parsing/anki/hotkey enums (kept commented out for future reference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ParsingReadingMode {
     #[default]
@@ -1808,8 +1587,10 @@ pub enum ParsingReadingMode {
     DictionaryReading,
     None,
 }
+*/
 
 /// Adjust the format and quality of screenshots created for cards.
+#[cfg(feature = "anki")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AnkiScreenshotFormat {
     #[default]
@@ -1825,6 +1606,7 @@ pub enum AnkiScreenshotFormat {
 /// The Deck root option will additionally check for duplicates in all child decks of the root deck.
 /// This allows adding cards that are unique for decks including a subdeck structure.
 /// For decks which don't have any parent-child hierarchy, both options function the same.
+#[cfg(feature = "anki")]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum AnkiDuplicateScope {
     #[default]
@@ -1834,6 +1616,7 @@ pub enum AnkiDuplicateScope {
 }
 
 /// When a duplicate is detected.
+#[cfg(feature = "anki")]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum AnkiDuplicateBehavior {
     #[default]
@@ -1849,6 +1632,7 @@ pub enum AnkiDuplicateBehavior {
 ///
 /// If set to `Non-Standard`, all tags that are included in the Card tags option will be filtered out from the list.
 /// If no tags remain after filtering, then the button will not be shown.
+#[cfg(feature = "anki")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum AnkiDisplayTags {
     #[default]
@@ -1866,6 +1650,7 @@ pub enum AnkiDisplayTags {
 /// This can be tested using the buttons below.
 ///
 /// _If an error occurs, [Anki](https://apps.ankiweb.net/) and/or [AnkiConnect](https://ankiweb.net/shared/info/2055492159) may need to be updated_.
+#[cfg(feature = "anki")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum AnkiNoteGuiMode {
     #[default]
@@ -1873,7 +1658,7 @@ pub enum AnkiNoteGuiMode {
     NoteEditor,
 }
 
-/// Sentence termination characters.
+/* Browser-extension-only sentence termination & hotkey enums (kept commented out for future reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum SentenceTerminationCharacterMode {
     #[default]
@@ -1883,14 +1668,6 @@ pub enum SentenceTerminationCharacterMode {
     None,
 }
 
-/// Hold a key while moving the cursor to scan text.
-///
-/// A keyboard modifier key can be used to activate text scanning when the cursor is moved.
-/// Alternatively, the `No Key` option can be used
-/// to scan text whenever the cursor is moved, without requiring any key to be held.
-///
-/// More advanced scanning input customization can be set up
-/// by enabling the `Advanced` option and clicking `Configure Advanced Scanning Inputs`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum InputsHotkeyModifier {
     NoKey,
@@ -1901,7 +1678,6 @@ pub enum InputsHotkeyModifier {
     Meta,
 }
 
-/// Defines the scope in which an input hotkey is active.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum InputsHotkeyScope {
     #[default]
@@ -1909,6 +1685,7 @@ pub enum InputsHotkeyScope {
     Search,
     Web,
 }
+*/
 
 #[cfg(test)]
 mod settings_tests {
@@ -1992,7 +1769,7 @@ mod settings_tests {
     }
 
     #[test]
-    fn reorder_dictionaries_survives_native_model_roundtrip() {
+    fn reorder_dictionaries_survives_json_roundtrip() {
         let mut options = YomichanOptions::new();
         {
             let prof_ptr = options.get_current_profile().unwrap();
@@ -2008,9 +1785,9 @@ mod settings_tests {
             ]);
         }
 
-        let encoded = native_model::encode(&options).expect("encode YomichanOptions");
-        let (decoded, _) =
-            native_model::decode::<YomichanOptions>(encoded).expect("decode YomichanOptions");
+        let encoded = options.encode_json().expect("encode YomichanOptions JSON");
+        let decoded = YomichanOptions::decode_settings_blob(&encoded)
+            .expect("decode YomichanOptions JSON");
         let prof_ptr = decoded.get_current_profile().unwrap();
         let prof = prof_ptr.read_arc();
         let keys: Vec<String> = prof.dictionaries().keys().cloned().collect();
@@ -2018,86 +1795,34 @@ mod settings_tests {
     }
 
     #[test]
-    fn yomichan_options_upgrades_from_v1_to_v2() {
-        let mut base_v2 = YomichanOptions::new();
-        {
-            let prof_ptr = base_v2.get_current_profile().unwrap();
-            let mut prof = prof_ptr.write_arc();
-            prof.set_language("es");
-            prof.options.audio.enabled = false;
-            prof.options.audio.volume = 75;
-            prof.options.audio.auto_play = true;
-            prof.options.audio.sources = vec![
-                AudioSourceOptions {
-                    audio_source_type: AudioSourceType::CustomJson,
-                    url: "http://127.0.0.1:5050/?term={term}".to_string(),
-                    voice: String::new(),
-                },
-                AudioSourceOptions {
-                    audio_source_type: AudioSourceType::LanguagePod101,
-                    url: String::new(),
-                    voice: String::new(),
-                },
-            ];
-        }
-
-        let v1: YomichanOptionsV1 = base_v2.into();
-        let v1_bytes = native_model::encode(&v1).expect("encode YomichanOptionsV1");
-
-        let (decoded, source_version) =
-            native_model::decode::<YomichanOptions>(v1_bytes).expect("upgrade v1 -> v2");
-        assert_eq!(source_version, 1);
-
-        let prof_ptr = decoded.get_current_profile().unwrap();
-        let prof = prof_ptr.read_arc();
-        assert_eq!(prof.options.general.language, "es");
-        assert!(!prof.options.audio.enabled);
-        assert_eq!(prof.options.audio.volume, 75);
-        assert!(prof.options.audio.auto_play);
-        assert_eq!(
-            prof.options.audio.fallback_sound_type,
-            AudioFallbackSoundType::Click
-        );
-        assert!(prof.options.audio.enable_default_audio_sources);
-        assert_eq!(prof.options.audio.sources.len(), 2);
-        assert_eq!(
-            prof.options.audio.sources[0].audio_source_type,
-            AudioSourceType::CustomJson
-        );
-        assert_eq!(
-            prof.options.audio.sources[1].audio_source_type,
-            AudioSourceType::LanguagePod101
-        );
-    }
-
-    #[test]
-    fn yomichan_options_v1_zero_audio_upgrades_to_yomitan_defaults() {
-        let mut base_v2 = YomichanOptions::new();
-        {
-            let prof_ptr = base_v2.get_current_profile().unwrap();
-            let mut prof = prof_ptr.write_arc();
-            prof.options.audio.enabled = false;
-            prof.options.audio.volume = 0;
-            prof.options.audio.auto_play = false;
-            prof.options.audio.sources.clear();
-        }
-
-        let v1: YomichanOptionsV1 = base_v2.into();
-        let v1_bytes = native_model::encode(&v1).expect("encode YomichanOptionsV1");
-
-        let (decoded, source_version) =
-            native_model::decode::<YomichanOptions>(v1_bytes).expect("upgrade v1 -> v2");
-        assert_eq!(source_version, 1);
-
-        let prof_ptr = decoded.get_current_profile().unwrap();
-        let prof = prof_ptr.read_arc();
-        assert!(prof.options.audio.enabled);
-        assert_eq!(prof.options.audio.volume, 100);
-        assert!(!prof.options.audio.auto_play);
-        assert_eq!(
-            prof.options.audio.fallback_sound_type,
-            AudioFallbackSoundType::Click
-        );
-        assert!(prof.options.audio.enable_default_audio_sources);
+    fn json_settings_ignores_legacy_browser_fields() {
+        let legacy_json = br#"{
+            "id": "global_user_options",
+            "version": "0.0.14",
+            "current_profile": 0,
+            "profiles": {
+                "Default": {
+                    "name": "Default",
+                    "condition_groups": [],
+                    "options": {
+                        "general": {
+                            "language": "de",
+                            "main_dictionary": "DE-EN",
+                            "font_family": "sans-serif",
+                            "popup_width": 400
+                        },
+                        "popup_window": { "width": 100 },
+                        "parsing": { "term_spacing": true },
+                        "clipboard": { "enable_background_monitor": false }
+                    }
+                }
+            }
+        }"#;
+        let decoded =
+            YomichanOptions::decode_settings_blob(legacy_json).expect("decode legacy JSON");
+        let prof = decoded.get_current_profile().unwrap();
+        let prof = prof.read();
+        assert_eq!(prof.options.general.language, "de");
+        assert_eq!(prof.options.general.main_dictionary, "DE-EN");
     }
 }

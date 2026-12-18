@@ -52,26 +52,36 @@ pub enum SearchError {
 
 #[derive(Error, Debug)]
 pub enum YomichanError {
-    #[error("[<yc_error::import>]:\n  {0}")]
+    #[error("import error: {0}")]
     Import(#[from] ImportError),
-    #[error("[<yc_error::db>]:\n  {0}")]
+    #[error("database error: {0}")]
     Database(#[from] DBError),
-    #[error("(-)[yc_error::<profile>]:\n  {0}")]
+    #[error("profile error: {0}")]
     Profile(#[from] ProfileError),
     #[cfg(feature = "anki")]
-    #[error("[yc_error::<anki>]:\n  {0}")]
+    #[error("anki error: {0}")]
     Anki(#[from] DisplayAnkiError),
     #[cfg(feature = "audio")]
-    #[error("[yc_error::<audio>]:\n  {0}")]
+    #[error("audio error: {0}")]
     Audio(#[from] yomichanrs_audio::AudioError),
-    #[error("[yc_error::<init>]:\n  {0}")]
+    #[error("initialization error: {0}")]
     Init(#[from] InitError),
-    #[error("[yc_error::<search>]:\n  {0}")]
+    #[error("search error: {0}")]
     Search(#[from] SearchError),
 }
 impl From<Box<InitError>> for YomichanError {
     fn from(value: Box<InitError>) -> Self {
         YomichanError::Init(*value)
+    }
+}
+impl From<Box<crate::database::dictionary_database::DictionaryDatabaseError>> for YomichanError {
+    fn from(e: Box<crate::database::dictionary_database::DictionaryDatabaseError>) -> Self {
+        YomichanError::Database(DBError::from(e))
+    }
+}
+impl From<rusqlite::Error> for YomichanError {
+    fn from(e: rusqlite::Error) -> Self {
+        YomichanError::Database(DBError::Sqlite(e))
     }
 }
 
@@ -112,7 +122,7 @@ pub enum DictionaryFileError {
 
 #[derive(Error, Debug)]
 pub enum ImportError {
-    #[error("cannot import {0} as it is already installed\n[help]: if you are attempting to update it, first call `Yomichan::delete_dictionaries(&self, names: &[&{0}])`, and try importing again")]
+    #[error("cannot import {0} as it is already installed\n[help]: if you are attempting to update it, first call `Yomichan::remove_dictionary(\"{0}\")`, and try importing again")]
     DictionaryAlreadyExists(String),
     #[error("dictionary file error: {0}")]
     DictionaryFile(#[from] DictionaryFileError),

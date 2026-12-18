@@ -35,11 +35,8 @@
 
 /// Core profile and settings logic.
 pub mod core;
-/// Dictionary-specific configuration and enabling/disabling.
-pub mod dictionary_options;
 /// Environment-specific information (platform, OS, etc.).
 pub mod environment;
-/// Detailed configuration options for scanning and translation.
-pub mod options;
-// Tests file for settings
-pub mod test;
+mod legacy_postcard;
+#[cfg(test)]
+mod test;

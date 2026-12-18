@@ -451,7 +451,7 @@ pub fn build_synthetic_db(name_prefix: &str, filler_terms: usize) -> TempSynthet
         opts
     };
 
-    let settings_blob = native_model::encode(&ycd_opts).expect("encode YomichanOptions");
+    let settings_blob = ycd_opts.encode_json().expect("encode YomichanOptions");
     db.set_settings(&settings_blob).expect("set_settings");
 
     TempSyntheticDb {

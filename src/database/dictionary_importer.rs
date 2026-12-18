@@ -4,7 +4,7 @@ use crate::database::dictionary_database::{
     DatabaseMetaPitch, DatabaseTag, DatabaseTermEntry, DictionaryDatabase,
 };
 use crate::settings::core::{DictionaryDefinitionsCollapsible, DictionaryOptions, YomichanProfile};
-use crate::utils::errors::{ImportError, ImportZipError};
+use crate::utils::errors::{ImportError, ImportZipError, YomichanError};
 use crate::Ptr;
 use crate::Yomichan;
 
@@ -51,7 +51,7 @@ impl Yomichan {
     pub fn import_dictionaries<P: AsRef<Path> + Send + Sync>(
         &self,
         zip_paths: &[P],
-    ) -> Result<(), ImportError> {
+    ) -> Result<(), YomichanError> {
         self.import_dictionaries_with_progress(zip_paths, |_| {})
     }
 
@@ -61,7 +61,7 @@ impl Yomichan {
         &self,
         zip_paths: &[P],
         on_progress: F,
-    ) -> Result<(), ImportError>
+    ) -> Result<(), YomichanError>
     where
         P: AsRef<Path> + Send + Sync,
         F: Fn(ImportProgress) + Send + Sync,
@@ -69,7 +69,7 @@ impl Yomichan {
         if zip_paths.is_empty() {
             return Ok(());
         }
-        ImportZipError::check_zip_paths(zip_paths)?;
+        ImportZipError::check_zip_paths(zip_paths).map_err(ImportError::from)?;
 
         let current_profile = self.options().read().get_current_profile()?;
         let total_files = zip_paths.len();
@@ -107,7 +107,7 @@ impl Yomichan {
                 Ok(pair) => imported.push(pair),
                 Err(err) => {
                     let _ = self.db.end_import_session();
-                    return Err(err);
+                    return Err(err.into());
                 }
             }
         }
@@ -135,7 +135,7 @@ impl Yomichan {
             .collect();
 
         current_profile.with_ptr_mut(|current_profile| {
-            let main_dictionary = current_profile.get_main_dictionary();
+            let main_dictionary = current_profile.main_dictionary();
             if main_dictionary.is_empty() {
                 if let Some(name) = first_with_terms.or_else(|| dictionary_opts.keys().next().cloned())
                 {
@@ -145,17 +145,7 @@ impl Yomichan {
             current_profile.extend_dictionaries(dictionary_opts);
         });
 
-        let options = self.options().read().clone();
-        let data_blob = encode(&options).expect("Failed to encode YomichanOptions");
-
-        self.db
-            .conn
-            .lock()
-            .execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                params!["options", data_blob],
-            )
-            .expect("Failed to update options");
+        self.save_settings()?;
         self.backend.scanner.clear_caches();
 
         on_progress(ImportProgress {
@@ -201,7 +191,7 @@ impl Backend {
             .collect();
 
         current_profile.with_ptr_mut(|current_profile| {
-            let main_dictionary = current_profile.get_main_dictionary();
+            let main_dictionary = current_profile.main_dictionary();
             if main_dictionary.is_empty() {
                 if let Some(name) = first_with_terms.or_else(|| dictionary_opts.keys().next().cloned())
                 {

@@ -1,167 +1,126 @@
-## [`yomichan-rs`](https://github.com/aramrw/yomichan_rs/commits/?until=2024-06-13) [![Crates.io](https://img.shields.io/crates/v/yomichan_rs.svg)](https://crates.io/crates/yomichan_rs) 
-#### Rust library based off _[Yomitan](https://github.com/yomidevs/yomitan) & [Yomichan](https://github.com/FooSoft/yomichan)_
-> [!CAUTION] 
-> This library is unstable and **will have breaking changes**
+# `yomichan_rs`
 
-### Features/Roadmap
-- [ ] **`Dictionary Imports`**
-    - [x] Basic Dictionary Importing
-        - [x] Index
-        - [x] Tags
-        - [x] Term
-        - [x] TermMeta
-        - [x] Kanji
-        - [x] KanjiMeta
-    - [ ] Advanced Importing
-        - [ ] Dictionaries with Images/Media
+[![Crates.io](https://img.shields.io/crates/v/yomichan_rs.svg)](https://crates.io/crates/yomichan_rs)
 
-### Multi-Language Deinflector [![github](https://img.shields.io/badge/github%20-blue.svg)](https://github.com/aramrw/deinflector) [![Crates.io](https://img.shields.io/crates/v/deinflector.svg)](https://crates.io/crates/deinflector) 
-- [ ] [Yomitan Supported Languages](https://github.com/yomidevs/yomitan/tree/HEAD/ext/js/language)
-    - [x] Japanese
-    - [x] Spanish
-    - [x] English
-    - [ ] Chinese
-    - [ ] Korean
-    - [ ] Arabic
-    - ... _more_
+A fast, thread-safe Rust dictionary lookup, deinflection, text scanning, term audio, and Anki integration engine modeled after [Yomitan](https://github.com/yomidevs/yomitan).
 
-### [Anki (Issue Tracker)](https://github.com/aramrw/yomichan_rs/issues/18)  
+> [!NOTE]
+> `yomichan_rs` is licensed under `GPL-3.0-or-later`. Standalone lower-level crates (`deinflector`, `yomichan_importer`, `anki_direct`) are `MIT`-licensed.
 
-- [ ] **`Note creation`**
-    - [ ]  Basic Features
-    - [ ] Notes 
-    - [x] Create new from search
-    - [ ] Edit Existing
-    - [ ] Delete Existing
-    - [ ] Overwrite Existing
-- [ ] **`Styling`**
+## Features
 
-### Misc
-- [ ] **`Entry Definitions`**
-    - [x] Plain Text (String)
-    - [ ] Html
-    - [ ] styles.css
+- **Streaming Dictionary Importing:** Parse Yomitan `.zip` archives or extracted dictionary folders (`index`, `tags`, `term`, `term_meta`, `kanji`, `kanji_meta`) directly into SQLite (`.ycd`) with progress callbacks.
+- **Multi-Language Deinflection:** Japanese, Spanish, English, German, and Chinese/Cantonese via [`deinflector`](https://github.com/aramrw/deinflector).
+- **Fast Lookup Modes:**
+  - `Yomichan::search(text)` — full-sentence longest-match segmentation (`SearchResult { segments }`).
+  - `Yomichan::search_first(text)` — offset-0 longest-match lookup for minimal latency.
+  - `Yomichan::search_at_offset(text, byte_offset)` — hover lookup with UTF-8 boundary snapping and automatic word-start snapping for spaced scripts (`SearchResolution::Word`).
+- **Rich Glossary & Frequency Data:** HTML + raw `styles.css` definitions, plain-text extraction, pitch accent, IPA, and normalized term frequencies (`get_frequencies` / `get_frequencies_bulk`).
+- **Optional Term Audio (`audio` feature):** Resolve and download pronunciations from Lingua Libre, LanguagePod101, Wiktionary, Custom URL, and Custom JSON sources via `yomichanrs_audio`.
+- **Optional Anki Integration (`anki` feature):** Build, update, deduplicate, and query Anki notes via AnkiConnect (`anki_direct`).
 
-## Examples
-```rust
-let mut ycd = Yomichan::new("db.ycd");
-ycd.set_language("ja");
-let res = ycd.search("今勉強中です");
-dbg!(res);
+## Cargo Feature Flags
+
+| Feature | Default | Description |
+| :--- | :--- | :--- |
+| `anki` | Off | Enables `yomichan_rs::anki` (`AnkiService` / `DisplayAnki`) and `anki_direct` integration. |
+| `audio` | Off | Enables `yomichan_rs::audio`, `Yomichan::resolve_term_audio`, and `Yomichan::download_term_audio`. |
+| `pprof` | Off | Enables optional flamegraph profiling in benchmarks/tests (Linux/macOS). |
+
+With default features disabled (`default-features = false`), `yomichan_rs` has zero HTTP client or Anki dependencies.
+
+## Quick Start
+
+```rust,no_run
+use yomichan_rs::Yomichan;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Open or create a .ycd SQLite database
+    let ycd = Yomichan::new("path/to/db.ycd")?;
+
+    // 2. Import Yomitan dictionary archives (.zip or extracted folders)
+    ycd.import_dictionaries(&["path/to/jmdict.zip"])?;
+
+    // 3. Configure active language & persist settings
+    ycd.set_language("ja")?;
+    ycd.save_settings()?;
+
+    // 4. Search a sentence (segmented into matched terms + unmatched text)
+    let result = ycd.search("日本語が好きです")?;
+    for segment in &result.segments {
+        for entry in &segment.entries {
+            for linked in entry.linked_definitions() {
+                println!("Meaning from {}:", linked.definition.dictionary);
+                for hw in linked.headwords {
+                    println!("  {} ({})", hw.term, hw.reading);
+                }
+            }
+        }
+    }
+
+    // 5. Low-latency hover lookup at a UTF-8 byte offset
+    if let Some(hit) = ycd.search_at_offset("日本語が好きです", 0)? {
+        if let Some(seg) = hit.segment {
+            println!("Hovered: {}", seg.text);
+        }
+    }
+
+    Ok(())
+}
 ```
-### Output example
-* See the full type at [TermSearchResultSegment](https://github.com/aramrw/yomichan_rs/blob/HEAD/src/text_scanner.rs#L36)
-```rust
-[
-    TermSearchResultsSegment {
-        text: "今",
-        results: Some(
-            TermSearchResults {
-                dictionary_entries: [
-                    TermDictionaryEntry {
-                        dictionary_alias: "旺文社国語辞典 第十一版 画像無し",
-                        headwords: [
-                            TermHeadword { term: "今", reading: "こん" },
-                        ],
-                        definitions: [
-                            TermDefinition {
-                                entries: [
-                                    TermGlossaryContentGroup {
-                                        plain_text: "こん【今】\n\
-                                                     〔教２〕\n\
-                                                     コン・キン㊥\n\
-                                                     いま\n\
-                                                     筆順：\n\n\
-                                                     （字義）\n\
-                                                     ① いま。現在。このごろ。最近。「今代（きんだい）・今人（こんじん）・今日（こんにち）・昨今・自今・当今」\n\
-                                                     ⇔昔(1)：昔(2)\n\
-                                                     ② きょう。「今日（きよう）・今朝（けさ・こんちよう）・今夜」\n\
-                                                     ③ こんど。このたび。「今回・今度・今年度」\n\
-                                                     今宵（こよい）・今際（いまわ）",
-                                    },
-                                ],
-                            },
-                        ],
-                    },
-                    TermDictionaryEntry {
-                        dictionary_alias: "旺文社国語辞典 第十一版 画像無し",
-                        headwords: [
-                            TermHeadword { term: "今", reading: "いま" },
-                        ],
-                        definitions: [
-                            TermDefinition {
-                                entries: [
-                                    TermGlossaryContentGroup {
-                                        plain_text: "いま【今】\n\
-                                                     🈩 （名）\n\
-                                                     ① 過去と現在との間の一瞬間。この瞬間。現在の時点。「逃げるなら―だ」\n\
-                                                     ② 現代。「―も通用している」「―小町」\n\
-                                                     ⇔昔\n\
-                                                     🈔 （副）\n\
-                                                     ① すぐに。じきに。「―行きます」\n\
-                                                     ② 今よりほんの少し前。「―着いたばかりだ」\n\
-                                                     ③ 前にあったことに加えて、この時に。さらに。そのうえに。「―一度言ってごらん」\n\
-                                                     現在・ただ今・現今・今日（こんにち）・今日日（きようび）・現時・現下・目下・当今・当世・当節・今頃（いまごろ）・今時分",
-                                    },
-                                ],
-                            },
-                        ],
-                    },
-                    // ... another entry for the reading "きん"
-                ],
-            },
-        ),
-    },
-    TermSearchResultsSegment {
-        text: "勉強",
-        results: Some(
-            TermSearchResults {
-                dictionary_entries: [
-                    TermDictionaryEntry {
-                        // ../ dictionary,
-                        // ../ headwords,
-                        definitions: [
-                            TermDefinition {
-                                entries: [
-                                    TermGlossaryContentGroup {
-                                        plain_text: "べん‐きょう【勉強】――キヤウ\n\
-                                                     （名・自他スル）\n\
-                                                     ① 学問や仕事など、物事に努め励むこと。\n\
-                                                     ② 知識や技能を学ぶこと。「受験―」\n\
-                                                     ③ 将来に役立つ経験や試練。「君にとっては、いい―だ」\n\
-                                                     ④ 商品などを安く売ること。「端数は―します」",
-                                    },
-                                ],
-                            },
-                        ],
-                    },
-                ],
-            },
-        ),
-    },
-   ../ "中",
-    ../ "です",
-]
+
+## Optional Term Audio (`features = ["audio"]`)
+
+```rust,no_run
+use yomichan_rs::Yomichan;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ycd = Yomichan::new("path/to/db.ycd")?;
+    let resolutions = ycd.resolve_term_audio("食べる", "たべる")?;
+    println!("Resolved {} source(s)", resolutions.len());
+
+    let downloaded = ycd.download_term_audio("食べる", "たべる", None)?;
+    println!(
+        "Downloaded {} bytes ({})",
+        downloaded.data.len(),
+        downloaded.suggested_filename()
+    );
+    Ok(())
+}
+```
+
+## Optional Anki Integration (`features = ["anki"]`)
+
+```rust,no_run
+use yomichan_rs::Yomichan;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ycd = Yomichan::new("path/to/db.ycd")?;
+    let anki = ycd.anki();
+
+    anki.configure_note_creation_auto()?;
+    let res = ycd.search("日本語")?;
+    if let Some(entry) = res.segments.first().and_then(|s| s.entries.first()) {
+        anki.add_entry(entry, Some("日本語を勉強しています。"))?;
+    }
+    Ok(())
+}
 ```
 
 ## Benchmarks
 
-Two self-contained benchmark harnesses are included:
-- **Criterion suite** ([`benches/translator_bench.rs`](benches/translator_bench.rs)): automatically builds a temporary 40,000-term synthetic `.ycd` database (no external dictionary files required) and measures `Merge`/`Group`/`Split`/`Simple` lookup modes, warm vs. cold `tag_cache`, hover vs. full-sentence structured segmentation, and 1-thread vs. 4-thread concurrency.
-- **Allocation & latency report** ([`examples/perf_report.rs`](examples/perf_report.rs)): prints `p50`/`p95`/`p99` latency, throughput (`ops/sec`), heap `allocs/op`, and `KB/op` on either the synthetic 40k-term DB or any real `.ycd` database.
+Two self-contained benchmark harnesses are included (no external dictionary files required):
+
+- **Criterion suite** ([`benches/translator_bench.rs`](benches/translator_bench.rs)): builds a synthetic 40,000-term `.ycd` database and measures `Merge`/`Group`/`Split`/`Simple` lookup modes, warm vs. cold `tag_cache`, hover vs. full-sentence segmentation, and 1-thread vs. 4-thread throughput.
+- **Latency & allocation report** ([`examples/perf_report.rs`](examples/perf_report.rs)): prints `p50`/`p95`/`p99` latency, `ops/sec`, heap `allocs/op`, and `KB/op`.
 
 ```sh
 # Criterion benchmark suite
 cargo bench --bench translator_bench
 
-# Latency percentiles + heap allocation profile on the synthetic 40k-term DB
+# Latency percentiles + heap allocation profile on synthetic 40k-term DB
 cargo run --release --example perf_report
 
 # Run perf_report against your own .ycd database
 YCD_BENCH_DB=/path/to/your.ycd YCD_BENCH_LANG=ja cargo run --release --example perf_report
-# Optional overrides: YCD_BENCH_QUERY="..." YCD_BENCH_SENTENCE="..."
 ```
-
-### Other Examples
-1. [yomichan_rs_gui](http://github.com/aramrw/yomichan_rs_gui) (wip):
-<img src="https://github.com/user-attachments/assets/b32cc484-8aa0-49e9-a68b-d2730ea173ea" width=350/>

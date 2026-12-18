@@ -27,9 +27,9 @@ pub struct InternalTermDictionaryEntry {
     /// Ways that a looked-up word might be an inflected form of this term.
     pub inflection_rule_chain_candidates: Vec<InternalInflectionRuleChainCandidate>,
     /// A score for the dictionary entry.
-    pub score: i128,
+    pub score: i64,
     /// The sorting value based on the determined term frequency.
-    pub frequency_order: i128,
+    pub frequency_order: i64,
     /// The alias of the dictionary.
     pub dictionary_alias: String,
     /// The index of the dictionary in the original list of dictionaries used for the lookup.
@@ -70,7 +70,7 @@ pub struct DictionaryEntryGroup {
 #[derive(Clone, Debug, Default)]
 pub struct FindInternalTermsResult {
     pub dictionary_entries: Vec<InternalTermDictionaryEntry>,
-    pub original_text_length: i128,
+    pub original_text_length: i64,
 }
 
 pub type TextCache =

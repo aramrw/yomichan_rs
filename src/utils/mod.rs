@@ -31,9 +31,10 @@ macro_rules! iter_variant_to_iter_type {
     };
 }
 
-/// type alias for a [ArcRwLockReadGuard];
-pub type PtrRGaurd<T> = ArcRwLockReadGuard<RawRwLock, T>;
-pub type PtrWGaurd<T> = ArcRwLockWriteGuard<RawRwLock, T>;
+/// Type alias for an [`ArcRwLockReadGuard`].
+pub type PtrRGuard<T> = ArcRwLockReadGuard<RawRwLock, T>;
+/// Type alias for an [`ArcRwLockWriteGuard`].
+pub type PtrWGuard<T> = ArcRwLockWriteGuard<RawRwLock, T>;
 
 /// Simple abstraction over [parking_lot::RwLock]
 #[derive(Deref, DerefMut)]

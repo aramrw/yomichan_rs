@@ -754,11 +754,11 @@ impl Translator {
         dictionary: &str,
         ascending: bool,
     ) {
-        let mut frequency_map: FastHashMap<usize, i128> = FastHashMap::default();
+        let mut frequency_map: FastHashMap<usize, i64> = FastHashMap::default();
         // Use .iter_mut() to get a mutable reference to each entry
         for entry in dictionary_entries.iter_mut() {
-            let mut frequency_min = i128::MAX;
-            let mut frequency_max = i128::MIN;
+            let mut frequency_min = i64::MAX;
+            let mut frequency_max = i64::MIN;
             for freq in &entry.frequencies {
                 if freq.dictionary != dictionary {
                     continue;
@@ -772,17 +772,17 @@ impl Translator {
             entry.frequency_order = match frequency_min <= frequency_max {
                 true => match ascending {
                     true => frequency_min,
-                    false => -frequency_max,
+                    false => frequency_max.saturating_neg(),
                 },
                 false => match ascending {
-                    true => i128::MAX,
+                    true => i64::MAX,
                     false => 0,
                 },
             };
 
             for def in entry.definitions.iter_mut() {
-                frequency_min = i128::MAX;
-                frequency_max = i128::MIN;
+                frequency_min = i64::MAX;
+                frequency_max = i64::MIN;
                 for headword_index in &def.headword_indices {
                     if let Some(frequency) = frequency_map.get(headword_index) {
                         frequency_min = frequency_min.min(*frequency);
@@ -793,10 +793,10 @@ impl Translator {
                 def.frequency_order = match frequency_min <= frequency_max {
                     true => match ascending {
                         true => frequency_min,
-                        false => -frequency_max,
+                        false => frequency_max.saturating_neg(),
                     },
                     false => match ascending {
-                        true => i128::MAX,
+                        true => i64::MAX,
                         false => 0,
                     },
                 };
@@ -1206,7 +1206,7 @@ impl Translator {
                             }
                         };
                         let freq_info = GenericFreqData::get_frequency_info(&frequency_data_value);
-                        let frequency_value_to_store = freq_info.frequency;
+                        let frequency_value_to_store = clamp_i128_to_i64(freq_info.frequency);
                         let display_value_str = freq_info.display_value;
                         let display_value_parsed_bool = freq_info.display_value_parsed;
                         for target_meta_headword in targets_vec.iter() {
@@ -1361,7 +1361,7 @@ impl Translator {
         dictionary_index: usize,
         dictionary_alias: String,
         has_reading: bool,
-        frequency: i128,
+        frequency: i64,
         display_value: Option<String>,
         display_value_parsed: bool,
     ) -> TermFrequency {
@@ -1639,8 +1639,8 @@ impl Translator {
         // instead of objects, to be generic.
         let mut sequence_list: Vec<GenericQueryRequest> = Vec::new();
         let mut grouped_dictionary_entries: Vec<DictionaryEntryGroup> = Vec::new();
-        // Maps sequence (i128) to the index in `grouped_dictionary_entries` vector
-        let mut grouped_dictionary_entries_map: FastHashMap<i128, usize> = FastHashMap::default();
+        // Maps sequence (i64) to the index in `grouped_dictionary_entries` vector
+        let mut grouped_dictionary_entries_map: FastHashMap<i64, usize> = FastHashMap::default();
         let mut ungrouped_dictionary_entries_map: FastIndexMap<String, InternalTermDictionaryEntry> =
             FastIndexMap::default();
         for dictionary_entry in dictionary_entries_input {
@@ -1649,7 +1649,6 @@ impl Translator {
                 let id = &first_definition.id;
                 let definition_dictionary = &first_definition.dictionary;
                 if let Some(&sequence) = first_definition.sequences.first() {
-                    // sequence is i128
                     if *definition_dictionary == *main_dictionary && sequence >= 0 {
                         let group_index_opt =
                             grouped_dictionary_entries_map.get(&sequence).copied();
@@ -1663,7 +1662,7 @@ impl Translator {
                                 grouped_dictionary_entries.push(new_group);
                                 let new_index = grouped_dictionary_entries.len() - 1;
                                 sequence_list.push(GenericQueryRequest {
-                                    query_type: QueryType::Sequence(sequence),
+                                    query_type: QueryType::Sequence(sequence as i128),
                                     dictionary: definition_dictionary.clone(),
                                 });
                                 grouped_dictionary_entries_map.insert(sequence, new_index);
@@ -2063,7 +2062,7 @@ impl Translator {
             check_duplicate_definitions = false;
         }
         // merge dictionary entry data
-        let mut score = i128::MIN;
+        let mut score = i64::MIN;
         let mut dictionary_index = usize::MAX;
         let mut dictionary_alias = "".to_string();
         let mut max_original_text_length = 0;
@@ -2461,7 +2460,7 @@ impl Translator {
         }
         FindInternalTermsResult {
             dictionary_entries,
-            original_text_length: original_text_length as i128,
+            original_text_length: clamp_i128_to_i64(original_text_length as i128),
         }
     }
     fn _merge_text_processor_rule_chains(
@@ -2607,9 +2606,10 @@ impl Translator {
         let max_original_text_length = original_text.len();
         let has_sequence = raw_sequence >= 0;
         let sequence = match has_sequence {
-            true => raw_sequence,
+            true => clamp_i128_to_i64(raw_sequence),
             false => -1,
         };
+        let score = clamp_i128_to_i64(score);
         let headword_tag_groups: Vec<DictionaryTag> = vec![];
         let definition_tag_groups: Vec<DictionaryTag> = vec![];
         tag_aggregator.add_tags(&headword_tag_groups, &dictionary, &term_tags);
@@ -2656,8 +2656,8 @@ impl Translator {
         dictionary_index: usize,
         dictionary_alias: String,
         id: String,
-        score: i128,
-        sequences: Vec<i128>,
+        score: i64,
+        sequences: Vec<i64>,
         is_primary: bool,
         tags: Vec<DictionaryTag>,
         entries: Vec<TermGlossaryContentGroup>,
@@ -2698,7 +2698,7 @@ impl Translator {
         is_primary: bool,
         text_processor_rule_chain_candidates: Vec<TextProcessorRuleChainCandidate>,
         inflection_rule_chain_candidates: Vec<InternalInflectionRuleChainCandidate>,
-        score: i128,
+        score: i64,
         dictionary_index: usize,
         dictionary_alias: String,
         source_term_exact_match_count: usize,
@@ -3842,10 +3842,15 @@ pub struct InternalTermDictionaryEntryWithIndexes {
 //     pub reading: Option<String>,
 // }
 //
+#[inline]
+fn clamp_i128_to_i64(value: i128) -> i64 {
+    value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
 #[derive(Clone, Debug)]
 pub struct FindTermsResult {
     pub dictionary_entries: Vec<TermDictionaryEntry>,
-    pub original_text_length: i128,
+    pub original_text_length: i64,
 }
 
 pub type TextProcessorMap = FastIndexMap<&'static str, PreAndPostProcessorsWithId>;
@@ -3889,7 +3894,7 @@ mod tests {
         dictionary: &str,
         id: &str,
         html: &str,
-        sequences: Vec<i128>,
+        sequences: Vec<i64>,
         headword_indices: Vec<usize>,
         is_primary: bool,
         tags: Vec<DictionaryTag>,
@@ -4276,7 +4281,7 @@ mod tests {
         }
     }
 
-    fn make_freq(dict: &str, freq: i128) -> TermFrequency {
+    fn make_freq(dict: &str, freq: i64) -> TermFrequency {
         TermFrequency {
             index: 0,
             headword_index: 0,

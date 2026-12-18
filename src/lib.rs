@@ -128,16 +128,19 @@ pub use crate::models::dictionary::{
 };
 pub use crate::models::freq::{normalize_frequency_rank, FrequencyInfo};
 pub use crate::scanner::core::{
-    SearchResult, SearchSegment, TermSearchResults, TermSearchResultsSegment, TextScanner,
+    slice_from_byte_offset, snap_byte_offset_to_word_start, OffsetSearchResult, SearchResult,
+    SearchSegment, TermSearchResults, TermSearchResultsSegment, TextScanner,
+    DEFAULT_MAX_HOVER_SCAN_CHARS,
 };
 #[cfg(feature = "anki")]
 use crate::settings::core::AnkiOptions;
 pub use crate::settings::core::{ProfileResult, YomichanProfile};
 pub use crate::translator::Translator;
 pub use crate::utils::errors::{DBError, InitError, YomichanError};
-pub use crate::utils::{Ptr, PtrRGaurd, PtrWGaurd};
+pub use crate::utils::{Ptr, PtrRGuard, PtrWGuard};
 
 // External re-exports
+#[cfg(feature = "anki")]
 pub use anki_direct;
 pub use indexmap;
 pub use parking_lot;
@@ -148,6 +151,8 @@ pub struct Yomichan {
     db_path: PathBuf,
     db: Arc<DictionaryDatabase>,
     backend: Backend,
+    #[cfg(feature = "audio")]
+    audio_client: parking_lot::Mutex<Option<audio::AudioClient>>,
 }
 
 impl Yomichan {
@@ -165,18 +170,13 @@ impl Yomichan {
             DictionaryDatabase::try_new(&db_path)
                 .map_err(|err| InitError::DatabaseConnectionFailed(err.to_string()))?,
         );
-        #[cfg(not(feature = "anki"))]
-        let backend = Backend::new(db.clone()).map_err(|err| {
-            DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
-                err.to_string(),
-            ))
-        })?;
-        #[cfg(feature = "anki")]
-        let backend = Backend::default_sync(db.clone())?;
+        let backend = Backend::new(db.clone())?;
         Ok(Self {
             db_path,
             db,
             backend,
+            #[cfg(feature = "audio")]
+            audio_client: parking_lot::Mutex::new(None),
         })
     }
 
@@ -186,7 +186,7 @@ impl Yomichan {
     }
 
     /// Returns the currently selected profile's ISO language code.
-    pub fn language(&self) -> ProfileResult<String> {
+    pub fn language(&self) -> Result<String, YomichanError> {
         self.with_profile(|profile| profile.options().general.language.clone())
     }
 
@@ -218,21 +218,10 @@ impl Yomichan {
                 .collect()
         })?;
 
-        let stats = self.db.frequency_dictionary_stats().map_err(|e| {
-            DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
-                e.to_string(),
-            ))
-        })?;
+        let stats = self.db.frequency_dictionary_stats()?;
 
         let keys: IndexSet<String> = lemmas.iter().cloned().collect();
-        let metas = self
-            .db
-            .find_term_meta_bulk(&keys, &enabled_dicts)
-            .map_err(|e| {
-                DBError::Import(crate::utils::errors::ImportError::ExternalImporter(
-                    e.to_string(),
-                ))
-            })?;
+        let metas = self.db.find_term_meta_bulk(&keys, &enabled_dicts)?;
 
         let mut best_by_term_dict: std::collections::HashMap<(String, String), (u32, Option<String>)> =
             std::collections::HashMap::new();
@@ -283,14 +272,11 @@ impl Yomichan {
         &self.db
     }
 
-    /// Returns a reference to the internal backend.
-    pub fn backend(&self) -> &Backend {
-        &self.backend
-    }
-
     /// Searches for terms in the given text using the currently selected profile.
     ///
-    /// This method is an alias for [`Yomichan::search_structured`].
+    /// The input text is scanned for matching dictionary terms using a longest-match strategy
+    /// and segmented into chunks of matched terms and unmatched raw text, making it suitable
+    /// for UI display (e.g., clickable words).
     ///
     /// # Arguments
     /// * `text` - The text to search. Typically a single sentence or word.
@@ -298,33 +284,7 @@ impl Yomichan {
     /// # Returns
     /// A [`SearchResult`] containing parsed segments and matched dictionary entries.
     pub fn search(&self, text: &str) -> Result<SearchResult, YomichanError> {
-        self.search_structured(text)
-    }
-
-    /// Searches only at offset 0 of `text`, returning the longest matching segment.
-    ///
-    /// Ideal for low-latency hover lookups where full-sentence segmentation is unnecessary.
-    pub fn search_first(&self, text: &str) -> Result<Option<SearchSegment>, YomichanError> {
-        let profile = self.backend.get_current_profile()?;
-        let profile = profile.read();
-        let opts = profile.options();
-        let res = self.backend.scanner.search_at_start(text, opts);
-        Ok(res.and_then(crate::scanner::core::SentenceParser::parse_first_segment))
-    }
-
-    /// Performs a structured search on the given text using the current profile.
-    ///
-    /// The input text is scanned for matching dictionary terms using a longest-match strategy.
-    /// The result is segmented into chunks of matched terms and unmatched raw text,
-    /// making it suitable for UI display (e.g., clickable words).
-    ///
-    /// # Arguments
-    /// * `text` - The text to search. Typically a single sentence or word.
-    ///
-    /// # Returns
-    /// A [`SearchResult`] containing parsed segments and matched dictionary entries.
-    pub fn search_structured(&self, text: &str) -> Result<SearchResult, YomichanError> {
-        tracing::info!("Structured search requested for text: '{}'", text);
+        tracing::info!("Search requested for text: '{}'", text);
         let profile = self.backend.get_current_profile().map_err(|e| {
             tracing::error!("Failed to get current profile: {:?}", e);
             e
@@ -343,11 +303,74 @@ impl Yomichan {
         tracing::info!("Search found {} total dictionary entries", res.dictionary_entries.len());
         let segments = crate::scanner::core::SentenceParser::parse_to_structured(res);
         tracing::info!("Parsed into {} segments", segments.len());
-        
+
         Ok(SearchResult {
             segments,
             original_text: text.to_string(),
         })
+    }
+
+    /// Searches only at offset 0 of `text`, returning the longest matching segment.
+    ///
+    /// Ideal for low-latency hover lookups where full-sentence segmentation is unnecessary.
+    pub fn search_first(&self, text: &str) -> Result<Option<SearchSegment>, YomichanError> {
+        let profile = self.backend.get_current_profile()?;
+        let profile = profile.read();
+        let opts = profile.options();
+        let res = self.backend.scanner.search_at_start(text, opts);
+        Ok(res.and_then(crate::scanner::core::SentenceParser::parse_first_segment))
+    }
+
+    /// Looks up the longest matching term starting at `byte_offset` inside `text`.
+    ///
+    /// When the active profile uses [`SearchResolution::Word`](crate::settings::core::SearchResolution::Word),
+    /// mid-word hover offsets in non-CJK scripts are snapped back to the beginning of the word.
+    /// Returns `Ok(None)` when `byte_offset` is out of bounds or lands on whitespace/control characters.
+    pub fn search_at_offset(
+        &self,
+        text: &str,
+        byte_offset: usize,
+    ) -> Result<Option<OffsetSearchResult>, YomichanError> {
+        let resolution = self.with_profile(|p| p.options().translation.search_resolution)?;
+        let effective_offset =
+            if resolution == crate::settings::core::SearchResolution::Word {
+                snap_byte_offset_to_word_start(text, byte_offset)
+            } else {
+                byte_offset
+            };
+
+        let Some((start_byte, slice)) =
+            slice_from_byte_offset(text, effective_offset, DEFAULT_MAX_HOVER_SCAN_CHARS)
+        else {
+            return Ok(None);
+        };
+
+        if slice
+            .chars()
+            .next()
+            .is_none_or(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Ok(None);
+        }
+
+        let segment = self.search_first(slice)?;
+        Ok(Some(OffsetSearchResult {
+            start_byte,
+            query: slice.to_string(),
+            segment,
+        }))
+    }
+
+    /// Returns a reusable [`audio::AudioClient`] initialized lazily on first use.
+    #[cfg(feature = "audio")]
+    pub fn audio_client(&self) -> Result<audio::AudioClient, YomichanError> {
+        let mut guard = self.audio_client.lock();
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = audio::AudioClient::new()?;
+        *guard = Some(client.clone());
+        Ok(client)
     }
 
     /// Resolves candidate term audio entries for `(term, reading)` using the active profile's
@@ -358,7 +381,7 @@ impl Yomichan {
         term: &str,
         reading: &str,
     ) -> Result<Vec<audio::SourceResolution>, YomichanError> {
-        let client = audio::AudioClient::new()?;
+        let client = self.audio_client()?;
         let (language, audio_opts) = self.with_profile(|profile| {
             (
                 profile.options().general.language.clone(),
@@ -383,7 +406,7 @@ impl Yomichan {
         reading: &str,
         preferred_audio_index: Option<usize>,
     ) -> Result<audio::DownloadedAudio, YomichanError> {
-        let client = audio::AudioClient::new()?;
+        let client = self.audio_client()?;
         let (language, audio_opts) = self.with_profile(|profile| {
             (
                 profile.options().general.language.clone(),
@@ -568,7 +591,7 @@ mod yomichan_ergonomics_tests {
         let reopened = Yomichan::new(&db_path).unwrap();
         reopened
             .with_profile(|p| {
-                assert!(p.get_main_dictionary().is_empty());
+                assert!(p.main_dictionary().is_empty());
                 assert!(!p.dictionaries().contains_key("TestDict"));
             })
             .unwrap();

@@ -25,8 +25,8 @@
 //! anki.configure_note_creation_auto()?;
 //!
 //! // Search and add a term to Anki
-//! let results = ycd.search("日本語").ok_or("Search failed")?;
-//! let first_entry = &results[0].results.as_ref().unwrap().dictionary_entries[0];
+//! let results = ycd.search("日本語")?;
+//! let first_entry = &results.segments[0].entries[0];
 //!
 //! anki.add_entry(first_entry, Some("日本語を勉強しています。"))?;
 //! # Ok(())
@@ -42,9 +42,12 @@
 //!
 //! ```rust,no_run
 //! # use yomichan_rs::Yomichan;
-//! # let ycd = Yomichan::new("path/to/db.ycd").unwrap();
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let ycd = Yomichan::new("path/to/db.ycd")?;
 //! let anki = ycd.anki();
 //! anki.update_all_anki_maps()?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ### 2. Discover and Select
@@ -52,7 +55,8 @@
 //!
 //! ```rust,no_run
 //! # use yomichan_rs::Yomichan;
-//! # let ycd = Yomichan::new("path/to/db.ycd").unwrap();
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let ycd = Yomichan::new("path/to/db.ycd")?;
 //! # let anki = ycd.anki();
 //! let decks = anki.deck_names();
 //! let models = anki.model_names();
@@ -60,6 +64,8 @@
 //! // Select by index (e.g., from a user's selection in a dropdown)
 //! anki.select_deck(0)?;
 //! anki.select_model(0)?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ### 3. Map the Fields
@@ -70,8 +76,9 @@
 //!
 //! ```rust,no_run
 //! use yomichan_rs::settings::core::FieldIndex;
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # use yomichan_rs::Yomichan;
-//! # let ycd = Yomichan::new("path/to/db.ycd").unwrap();
+//! # let ycd = Yomichan::new("path/to/db.ycd")?;
 //! # let anki = ycd.anki();
 //!
 //! anki.set_field_mappings(&[
@@ -80,34 +87,42 @@
 //!     FieldIndex::Definition(2), // Put the Definition in Anki field 2
 //!     FieldIndex::Sentence(3),   // Put the Context Sentence in Anki field 3
 //! ])?;
+//! # Ok(())
+//! # }
 //! ```
 //! Or alternatively: 
 //!
 //! ```rust,no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # use yomichan_rs::Yomichan;
 //! # use yomichan_rs::settings::core::FieldIndex;
-//! # let mut ycd = Yomichan::new("path/to/db.ycd").unwrap();
+//! # let ycd = Yomichan::new("path/to/db.ycd")?;
 //! let mappings = [FieldIndex::Term(0), FieldIndex::Definition(1)];
 //!
 //! ycd.anki().configure_note_creation(
-//!     "Japanese Vocabulary", // Deck Name
 //!     "Basic-Model",         // Model Name
-//!     &mappings
+//!     "Japanese Vocabulary", // Deck Name
+//!     &mappings,
 //! )?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ### 4. Action
 //! Once configured, you can build and add notes directly.
 //!
 //! ```rust,no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # use yomichan_rs::Yomichan;
-//! # let ycd = Yomichan::new("path/to/db.ycd").unwrap();
+//! # let ycd = Yomichan::new("path/to/db.ycd")?;
 //! # let anki = ycd.anki();
-//! # let sentence = "日本語が好きで勉強したくなってきた"
-//! # let segments = ycd.search("日本語").unwrap();
+//! # let sentence = "日本語が好きで勉強したくなってきた";
+//! # let search = ycd.search("日本語")?;
 //! // gets the entry for 日本語
-//! # let first_entry = &segments[0].results.as_ref().unwrap().dictionary_entries[0];
+//! # let first_entry = &search.segments[0].entries[0];
 //! let note_ids = anki.add_entry(first_entry, Some(sentence))?;
+//! # Ok(())
+//! # }
 //! ```
 //! ## Other Usecases
 //!
@@ -120,25 +135,20 @@
 //! # let ycd = Yomichan::new("path/to/db.ycd").unwrap();
 //! # let anki = ycd.anki();
 //! let sentence = "日本語が好きで勉強したくなってきた";
-//! let segments = ycd.search(sentence).ok_or("Search failed")?;
+//! let search = ycd.search(sentence)?;
 //!
 //! let mut pending_notes = Vec::new();
 //!
-//! for segment in segments {
-//!     if let Some(res) = segment.results {
-//!         // Get the first entry for each recognized word
-//!         let entry = &res.dictionary_entries[0];
-//!
-//!         // .build_note_from_entry creates an anki_direct::Note object 
-//!         // but does not communicate with Anki yet.
+//! for segment in &search.segments {
+//!     if let Some(entry) = segment.entries.first() {
+//!         // `.build_note_from_entry` creates an `anki_direct::Note` object
+//!         // without communicating with Anki yet.
 //!         let note = anki.build_note_from_entry(entry, Some(sentence))?;
 //!         pending_notes.push(note);
 //!     }
 //! }
 //!
-//! for note in pending_notes {
-//!     anki.add_entry(note, sentence.into())?;
-//! }
+//! anki.add_notes(&pending_notes)?;
 //!
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -152,4 +162,8 @@ pub use core::{
     DisplayAnki, DisplayAnkiError, InMemoryMedia, KnowledgeState, LemmaKnowledge, MediaInput,
     NoteBuildOptions, NoteUpdateOptions,
 };
+/// Ergonomic alias for [`DisplayAnki`].
+pub type AnkiService = DisplayAnki;
+/// Ergonomic alias for [`DisplayAnkiError`].
+pub type AnkiServiceError = DisplayAnkiError;
 pub use glossary_html::scope_dictionary_css;

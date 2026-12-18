@@ -1,5 +1,8 @@
 use crate::settings::core::{AudioOptions, AudioSourceOptions, AudioSourceType};
-use yomichanrs_audio::{AudioClient, AudioRequest, AudioResult, AudioSource, DownloadedAudio, SourceResolution};
+use yomichanrs_audio::{
+    AudioClient, AudioQueryOptions, AudioRequest, AudioResult, AudioSource, DownloadedAudio,
+    SourceResolution,
+};
 
 /// Converts a single [`AudioSourceOptions`] entry into a [`yomichanrs_audio::AudioSource`].
 ///
@@ -41,7 +44,11 @@ pub fn resolve_audio_with_options(
 ) -> Vec<SourceResolution> {
     let sources = audio_sources_from_profile(opts);
     let request = AudioRequest::new(term, reading, language);
-    client.resolve_all(&sources, &request, opts.enable_default_audio_sources)
+    let query_opts = AudioQueryOptions {
+        enable_default_sources: opts.enable_default_audio_sources,
+        preferred_audio_index: None,
+    };
+    client.resolve_all_with_options(&sources, &request, &query_opts)
 }
 
 /// Downloads the first valid term audio for the given [`AudioOptions`] and `language`.
@@ -55,12 +62,11 @@ pub fn download_audio_with_options(
 ) -> AudioResult<DownloadedAudio> {
     let sources = audio_sources_from_profile(opts);
     let request = AudioRequest::new(term, reading, language);
-    client.download_first(
-        &sources,
-        &request,
+    let query_opts = AudioQueryOptions {
+        enable_default_sources: opts.enable_default_audio_sources,
         preferred_audio_index,
-        opts.enable_default_audio_sources,
-    )
+    };
+    client.download_first_with_options(&sources, &request, &query_opts)
 }
 
 #[cfg(feature = "anki")]
