@@ -158,9 +158,9 @@ pub mod glossary_html;
 
 pub use anki_direct::notes::Note;
 pub use core::{
-    format_definitions, format_definitions_with_styles, format_frequencies, DefinitionFormat,
-    DisplayAnki, DisplayAnkiError, InMemoryMedia, KnowledgeState, LemmaKnowledge, MediaInput,
-    NoteBuildOptions, NoteUpdateOptions,
+    format_definitions, format_definitions_with_styles, format_deinflections, format_frequencies,
+    AnkiNoteMatch, DefinitionFormat, DisplayAnki, DisplayAnkiError, InMemoryMedia, KnowledgeState,
+    LemmaKnowledge, MediaInput, NoteBuildOptions, NoteUpdateOptions,
 };
 /// Ergonomic alias for [`DisplayAnki`].
 pub type AnkiService = DisplayAnki;

@@ -247,6 +247,15 @@ pub struct NoteUpdateOptions {
     pub extra_tags: Vec<String>,
 }
 
+/// Summary of an existing Anki note matched by term search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnkiNoteMatch {
+    pub note_id: i64,
+    pub term: String,
+    #[serde(default)]
+    pub sentence_preview: Option<String>,
+}
+
 /// Replaces global Anki maps while remapping every profile's selected deck/model indices
 /// to keep pointing at the same deck/model names when AnkiConnect returns a different ordering.
 pub(crate) fn apply_updated_anki_maps(
@@ -779,6 +788,219 @@ impl DisplayAnki {
         Ok(())
     }
 
+    /// Searches Anki for notes in the active profile's deck whose mapped `Term` field
+    /// matches `term` (case-insensitively, exact-case and newest notes ranked first).
+    pub fn find_notes_by_term(&self, term: &str) -> Result<Vec<AnkiNoteMatch>, DisplayAnkiError> {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (deck_name, term_field_name, sentence_field_name) = {
+            let profile = self.options.read().get_current_profile()?;
+            let profile_guard = profile.read();
+            let anki_opts = profile_guard.anki_options();
+            let anki_fields = anki_opts
+                .anki_fields()
+                .as_ref()
+                .ok_or(DisplayAnkiError::AnkiFieldsUninitialized)?;
+            let term_field = anki_fields
+                .fields()
+                .iter()
+                .find_map(|f| match f {
+                    AnkiTermFieldType::Term(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    DisplayAnkiError::Custom(
+                        "No Term field mapping configured for the active Anki profile."
+                            .to_string(),
+                    )
+                })?;
+            let sentence_field = anki_fields.fields().iter().find_map(|f| match f {
+                AnkiTermFieldType::Sentence(name) => Some(name.clone()),
+                _ => None,
+            });
+            let deck = self
+                .deck_names()
+                .get(*anki_fields.selected_deck())
+                .cloned()
+                .unwrap_or_default();
+            (deck, term_field, sentence_field)
+        };
+
+        let escape_anki = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let term_clause = format!("{term_field_name}:\"{}\"", escape_anki(trimmed));
+        let query = if !deck_name.is_empty() {
+            format!("deck:\"{}\" {}", escape_anki(&deck_name), term_clause)
+        } else {
+            term_clause
+        };
+
+        let client = self.client.read();
+        let mut note_ids = client.notes().find_notes(AnkiQuery::from(query.as_str()))?;
+        if note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        note_ids.sort_unstable_by(|a, b| b.cmp(a));
+        note_ids.truncate(25);
+        let infos = client.notes().get_notes_infos(&note_ids)?;
+
+        Ok(filter_and_sort_note_matches(
+            &infos,
+            trimmed,
+            &term_field_name,
+            sentence_field_name.as_deref(),
+        ))
+    }
+
+    /// Builds the `updateNoteFields` JSON payload and normalized tag list for overwriting
+    /// all non-`Term` mapped fields on `note_id`.
+    pub fn build_overwrite_note_payload(
+        &self,
+        note_id: isize,
+        entry: &TermDictionaryEntry,
+        opts: &NoteBuildOptions,
+    ) -> Result<(Option<serde_json::Value>, Vec<String>), DisplayAnkiError> {
+        let (base_tags, field_mappings) = {
+            let profile = self.options.read().get_current_profile()?;
+            let profile_guard = profile.read();
+            let anki_opts = profile_guard.anki_options();
+            let anki_fields = anki_opts
+                .anki_fields()
+                .as_ref()
+                .ok_or(DisplayAnkiError::AnkiFieldsUninitialized)?;
+            (anki_opts.tags().clone(), anki_fields.fields().clone())
+        };
+
+        let mut fields = serde_json::Map::new();
+        let mut audios: Vec<Media> = Vec::new();
+        let mut pictures: Vec<Media> = Vec::new();
+
+        for mapping in &field_mappings {
+            match mapping {
+                AnkiTermFieldType::Term(_) => {}
+                AnkiTermFieldType::Reading(field_name) => {
+                    let value = format_headword_readings(entry);
+                    fields.insert(field_name.clone(), serde_json::Value::String(value));
+                }
+                AnkiTermFieldType::Definition(field_name) => {
+                    let value = match &opts.definition_override {
+                        Some(custom) => custom.clone(),
+                        None => self.format_entry_definitions(entry, opts.definition_format),
+                    };
+                    fields.insert(field_name.clone(), serde_json::Value::String(value));
+                }
+                AnkiTermFieldType::Sentence(field_name) => {
+                    let value = opts.sentence.clone().unwrap_or_default();
+                    fields.insert(field_name.clone(), serde_json::Value::String(value));
+                }
+                AnkiTermFieldType::Frequency(field_name) => {
+                    let value = format_frequencies(entry, opts.definition_format);
+                    fields.insert(field_name.clone(), serde_json::Value::String(value));
+                }
+                AnkiTermFieldType::Deinflections(field_name) => {
+                    let value = format_deinflections(entry, opts.definition_format);
+                    fields.insert(field_name.clone(), serde_json::Value::String(value));
+                }
+                AnkiTermFieldType::TermAudio(field_name) => {
+                    fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    if let Some(input) = &opts.term_audio {
+                        let mut media = attach_media(input, field_name)?;
+                        media.data(None)?;
+                        audios.push(media);
+                    }
+                }
+                AnkiTermFieldType::SentenceAudio(field_name) => {
+                    fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    if let Some(input) = &opts.sentence_audio {
+                        let mut media = attach_media(input, field_name)?;
+                        media.data(None)?;
+                        audios.push(media);
+                    }
+                }
+                AnkiTermFieldType::Image(field_name) => {
+                    fields.insert(field_name.clone(), serde_json::Value::String(String::new()));
+                    if let Some(input) = &opts.image {
+                        let mut media = attach_media(input, field_name)?;
+                        media.data(None)?;
+                        pictures.push(media);
+                    }
+                }
+            }
+        }
+
+        let mut seen_tags = HashSet::new();
+        let clean_tags: Vec<String> = base_tags
+            .into_iter()
+            .chain(opts.extra_tags.iter().cloned())
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join("_"))
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.clone()))
+            .collect();
+
+        if fields.is_empty() && audios.is_empty() && pictures.is_empty() && clean_tags.is_empty() {
+            return Err(DisplayAnkiError::Custom(
+                "No non-term fields or tags configured to overwrite.".to_string(),
+            ));
+        }
+
+        let note_payload = if !fields.is_empty() || !audios.is_empty() || !pictures.is_empty() {
+            let mut note_obj = serde_json::Map::new();
+            note_obj.insert("id".to_string(), serde_json::json!(note_id));
+            note_obj.insert("fields".to_string(), serde_json::Value::Object(fields));
+            if !audios.is_empty() {
+                note_obj.insert("audio".to_string(), serde_json::to_value(&audios).unwrap());
+            }
+            if !pictures.is_empty() {
+                note_obj.insert("picture".to_string(), serde_json::to_value(&pictures).unwrap());
+            }
+            Some(serde_json::json!({ "note": note_obj }))
+        } else {
+            None
+        };
+
+        Ok((note_payload, clean_tags))
+    }
+
+    /// Overwrites all non-`Term` mapped fields on an existing Anki note via AnkiConnect
+    /// (`updateNoteFields` and `addTags`), preserving the note's `Term` field and SRS scheduling.
+    pub fn overwrite_note_preserving_term(
+        &self,
+        note_id: isize,
+        entry: &TermDictionaryEntry,
+        opts: &NoteBuildOptions,
+    ) -> Result<(), DisplayAnkiError> {
+        let (note_payload, clean_tags) = self.build_overwrite_note_payload(note_id, entry, opts)?;
+        let client = self.client.read();
+        let notes = client.notes();
+
+        if let Some(params) = note_payload {
+            let payload = anki_direct::generic::GenericRequestBuilder::default()
+                .action("updateNoteFields".into())
+                .version(notes.version)
+                .params(Some(params))
+                .build()
+                .unwrap();
+            notes.post_generic_request::<serde_json::Value>(payload)?;
+        }
+
+        if !clean_tags.is_empty() {
+            let params = serde_json::json!({
+                "notes": [note_id],
+                "tags": clean_tags.join(" "),
+            });
+            let payload = anki_direct::generic::GenericRequestBuilder::default()
+                .action("addTags".into())
+                .version(notes.version)
+                .params(Some(params))
+                .build()
+                .unwrap();
+            notes.post_generic_request::<serde_json::Value>(payload)?;
+        }
+
+        Ok(())
+    }
+
     /// Returns `(deck_name, term_field_name)` for the active profile when Anki fields
     /// and a `Term` mapping are configured (`deck_name` is empty if no deck is selected).
     pub fn active_term_cache_scope(&self) -> Option<(String, String)> {
@@ -1120,6 +1342,12 @@ impl DisplayAnki {
                         note_builder.field(field_name, &value);
                     }
                 }
+                AnkiTermFieldType::Deinflections(field_name) => {
+                    let value = format_deinflections(entry, opts.definition_format);
+                    if !value.is_empty() {
+                        note_builder.field(field_name, &value);
+                    }
+                }
                 AnkiTermFieldType::TermAudio(field_name) => {
                     if let Some(input) = &opts.term_audio {
                         audios.push(attach_media(input, field_name)?);
@@ -1427,7 +1655,8 @@ impl DisplayAnki {
                 FieldIndex::Frequency,
                 FieldIndex::TermAudio,
                 FieldIndex::SentenceAudio,
-                FieldIndex::Image, // Lowest priority
+                FieldIndex::Image,
+                FieldIndex::Deinflections, // Lowest priority
             ];
 
             let num_fields_in_model = model_details.fields.len();
@@ -1479,6 +1708,63 @@ fn strip_html_tags(input: &str) -> String {
         }
     }
     out
+}
+
+fn build_sentence_preview(raw: &str, max_chars: usize) -> Option<String> {
+    let stripped = strip_html_tags(raw);
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        Some(format!("{preview}…"))
+    } else {
+        Some(preview)
+    }
+}
+
+fn filter_and_sort_note_matches(
+    infos: &[anki_direct::result::NotesInfoData],
+    query_term: &str,
+    term_field_name: &str,
+    sentence_field_name: Option<&str>,
+) -> Vec<AnkiNoteMatch> {
+    let trimmed = query_term.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_lowercase();
+
+    let mut ranked: Vec<(bool, AnkiNoteMatch)> = Vec::new();
+    for info in infos {
+        let Some(field) = info.fields.get(term_field_name) else {
+            continue;
+        };
+        let cleaned = strip_html_tags(&field.value).trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let exact_case = cleaned == trimmed;
+        if !exact_case && cleaned.to_lowercase() != lower {
+            continue;
+        }
+        let sentence_preview = sentence_field_name
+            .and_then(|sf| info.fields.get(sf))
+            .and_then(|sf| build_sentence_preview(&sf.value, 60));
+        ranked.push((
+            exact_case,
+            AnkiNoteMatch {
+                note_id: info.noteId as i64,
+                term: cleaned,
+                sentence_preview,
+            },
+        ));
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.note_id.cmp(&a.1.note_id)));
+    ranked.into_iter().map(|(_, m)| m).collect()
 }
 
 fn format_headword_terms(entry: &TermDictionaryEntry) -> String {
@@ -1563,6 +1849,52 @@ pub fn format_frequencies(entry: &TermDictionaryEntry, format: DefinitionFormat)
             .map(|(dict, val)| format!("{dict}: {val}"))
             .collect::<Vec<_>>()
             .join(", "),
+    }
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Formats all deduplicated deinflection rule chains of a [`TermDictionaryEntry`] as HTML or plain text.
+pub fn format_deinflections(entry: &TermDictionaryEntry, format: DefinitionFormat) -> String {
+    let mut seen = HashSet::new();
+    let mut chains: Vec<String> = Vec::new();
+    for cand in &entry.inflection_rule_chain_candidates {
+        if cand.inflection_rules.is_empty() {
+            continue;
+        }
+        let chain = cand
+            .inflection_rules
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        if !chain.is_empty() && seen.insert(chain.clone()) {
+            chains.push(chain);
+        }
+    }
+    if chains.is_empty() {
+        return String::new();
+    }
+    match format {
+        DefinitionFormat::Html => {
+            let list_items: String = chains
+                .into_iter()
+                .map(|chain| format!("<li>{}</li>", escape_html_text(&chain)))
+                .collect();
+            format!("<ul style=\"text-align: left;\">{list_items}</ul>")
+        }
+        DefinitionFormat::PlainText => chains.join(", "),
     }
 }
 
@@ -2387,7 +2719,21 @@ mod displayanki {
 
 #[cfg(test)]
 mod tests {
-    use super::{NoteModTimeEntry, pick_latest_modified_note_id};
+    use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+    use anki_direct::result::{FieldData, NotesInfoData};
+    use indexmap::IndexMap;
+    use yomichan_importer::dictionary_database::TermSourceMatchSource;
+    use yomichan_importer::structured_content::TermGlossaryContentGroup;
+
+    use super::{
+        AnkiNoteMatch, DefinitionFormat, InMemoryMedia, MediaInput, NoteBuildOptions,
+        NoteModTimeEntry, filter_and_sort_note_matches, pick_latest_modified_note_id,
+    };
+    use crate::models::dictionary::{
+        TermDefinition, TermDictionaryEntry, TermFrequency, TermHeadword,
+    };
+    use crate::settings::core::FieldIndex;
+    use crate::Yomichan;
 
     #[test]
     fn pick_latest_modified_note_id_prefers_most_recently_modified() {
@@ -2417,5 +2763,406 @@ mod tests {
 
         assert_eq!(pick_latest_modified_note_id(&[], &[50, 120]), Some(120));
         assert_eq!(pick_latest_modified_note_id(&[], &[]), None);
+    }
+
+    #[test]
+    fn filter_and_sort_note_matches_ranks_exact_case_and_newest_first() {
+        let make_info = |id: u128, term: &str, sentence: &str| {
+            let mut fields = IndexMap::new();
+            fields.insert(
+                "Expression".to_string(),
+                FieldData {
+                    value: term.to_string(),
+                    order: 0,
+                },
+            );
+            fields.insert(
+                "Sentence".to_string(),
+                FieldData {
+                    value: sentence.to_string(),
+                    order: 1,
+                },
+            );
+            NotesInfoData {
+                noteId: id,
+                modelName: "Default".to_string(),
+                tags: Vec::new(),
+                fields,
+            }
+        };
+
+        let infos = vec![
+            make_info(10, "<span>casa</span>", "En la   <b>casa</b>"),
+            make_info(30, "casas", "Muchas casas"),
+            make_info(20, "Casa", "Una casa"),
+            make_info(25, "casa", "Otra casa"),
+        ];
+
+        let matches = filter_and_sort_note_matches(&infos, "Casa", "Expression", Some("Sentence"));
+        assert_eq!(
+            matches,
+            vec![
+                AnkiNoteMatch {
+                    note_id: 20,
+                    term: "Casa".to_string(),
+                    sentence_preview: Some("Una casa".to_string()),
+                },
+                AnkiNoteMatch {
+                    note_id: 25,
+                    term: "casa".to_string(),
+                    sentence_preview: Some("Otra casa".to_string()),
+                },
+                AnkiNoteMatch {
+                    note_id: 10,
+                    term: "casa".to_string(),
+                    sentence_preview: Some("En la casa".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn build_overwrite_note_payload_omits_term_and_rewrites_other_fields() {
+        let base = std::env::temp_dir().join(format!("yomichan_overwrite_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("overwrite_test.ycd");
+        let ycd = Yomichan::new(&db_path).unwrap();
+
+        {
+            let opts_ptr = ycd.options();
+            let opts = opts_ptr.read();
+            let mut global_anki = opts.anki().write();
+            let mut models = IndexMap::new();
+            models.insert(
+                "Basic".to_string(),
+                FullModelDetails {
+                    name: "Basic".to_string(),
+                    fields: vec![
+                        "Expression".to_string(),
+                        "Reading".to_string(),
+                        "Sentence".to_string(),
+                        "Glossary".to_string(),
+                        "Frequency".to_string(),
+                        "TermAudio".to_string(),
+                        "SentenceAudio".to_string(),
+                        "Image".to_string(),
+                    ],
+                    styling: ModelStyling {
+                        css: String::new(),
+                        is_cloze: false,
+                    },
+                    templates: ModelTemplates {
+                        inner: IndexMap::new(),
+                    },
+                },
+            );
+            *global_anki.note_models_map_mut() = models.into();
+            let mut decks = IndexMap::new();
+            decks.insert("Default".to_string(), None);
+            *global_anki.decks_map_mut() = decks.into();
+        }
+
+        let anki = ycd.anki();
+        anki.select_deck(0).unwrap();
+        anki.select_model(0).unwrap();
+        anki.set_field_mappings(&[
+            FieldIndex::Term(0),
+            FieldIndex::Reading(1),
+            FieldIndex::Sentence(2),
+            FieldIndex::Definition(3),
+            FieldIndex::Frequency(4),
+            FieldIndex::TermAudio(5),
+            FieldIndex::SentenceAudio(6),
+            FieldIndex::Image(7),
+        ])
+        .unwrap();
+        anki.set_tags(vec!["yomichan".to_string()]).unwrap();
+
+        let entry = TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: Vec::new(),
+            inflection_rule_chain_candidates: Vec::new(),
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: String::new(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: true,
+            max_original_text_length: 2,
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: "食べる".to_string(),
+                reading: "たべる".to_string(),
+                sources: Vec::new(),
+                tags: Vec::new(),
+                word_classes: Vec::new(),
+            }],
+            definitions: vec![TermDefinition {
+                id: "d1".to_string(),
+                index: 0,
+                headword_indices: vec![0],
+                dictionary: "JMdict".to_string(),
+                dictionary_alias: "JMdict".to_string(),
+                dictionary_index: 0,
+                score: 0,
+                frequency_order: 0,
+                sequences: Vec::new(),
+                tags: Vec::new(),
+                entries: vec![TermGlossaryContentGroup {
+                    html: "to eat".into(),
+                }],
+                is_primary: true,
+            }],
+            pronunciations: Vec::new(),
+            frequencies: vec![TermFrequency {
+                index: 0,
+                dictionary: "JPDB".to_string(),
+                dictionary_alias: "JPDB".to_string(),
+                dictionary_index: 0,
+                headword_index: 0,
+                frequency: 120,
+                display_value: Some("120".to_string()),
+                display_value_parsed: true,
+                has_reading: true,
+            }],
+        };
+
+        let opts = NoteBuildOptions {
+            sentence: Some("ラーメンを食べる。".to_string()),
+            definition_format: DefinitionFormat::PlainText,
+            image: Some(MediaInput::Bytes(InMemoryMedia {
+                filename: "clip.jpg".to_string(),
+                data: vec![1, 2, 3],
+            })),
+            extra_tags: vec!["mpv".to_string(), "ep 1".to_string()],
+            ..Default::default()
+        };
+
+        let (payload, tags) = anki
+            .build_overwrite_note_payload(42, &entry, &opts)
+            .expect("build overwrite payload");
+        let note = payload.expect("note payload")["note"].clone();
+        let fields = note["fields"].as_object().expect("fields object");
+
+        assert!(
+            !fields.contains_key("Expression"),
+            "Term field must not be overwritten"
+        );
+        assert_eq!(fields["Reading"], "たべる");
+        assert_eq!(fields["Sentence"], "ラーメンを食べる。");
+        assert_eq!(fields["Glossary"], "to eat");
+        assert_eq!(fields["Frequency"], "JPDB: 120");
+        assert_eq!(fields["TermAudio"], "");
+        assert_eq!(fields["SentenceAudio"], "");
+        assert_eq!(fields["Image"], "");
+        assert_eq!(note["picture"].as_array().unwrap().len(), 1);
+        assert!(note.get("audio").is_none());
+        assert_eq!(tags, vec!["yomichan", "mpv", "ep_1"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_deinflections_formats_dedups_and_escapes() {
+        use super::*;
+        use crate::models::dictionary::{TermDictionaryEntry, TermHeadword};
+        use deinflector::transformer::{
+            InflectionRule, InflectionRuleChainCandidate, InflectionSource,
+        };
+        use yomichan_importer::dictionary_database::TermSourceMatchSource;
+
+        let make_rule = |name: &str| InflectionRule {
+            name: name.to_string(),
+            description: None,
+        };
+
+        let mut entry = TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: Vec::new(),
+            inflection_rule_chain_candidates: Vec::new(),
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: String::new(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: false,
+            max_original_text_length: 4,
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: "verängstigen".to_string(),
+                reading: String::new(),
+                sources: Vec::new(),
+                tags: Vec::new(),
+                word_classes: Vec::new(),
+            }],
+            definitions: Vec::new(),
+            pronunciations: Vec::new(),
+            frequencies: Vec::new(),
+        };
+
+        assert_eq!(format_deinflections(&entry, DefinitionFormat::Html), "");
+        assert_eq!(format_deinflections(&entry, DefinitionFormat::PlainText), "");
+
+        entry.inflection_rule_chain_candidates = vec![
+            InflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: Vec::new(),
+            },
+            InflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: vec![make_rule("past participle")],
+            },
+            InflectionRuleChainCandidate {
+                source: InflectionSource::Dictionary,
+                inflection_rules: vec![make_rule("past participle")],
+            },
+            InflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: vec![make_rule("polite"), make_rule("past <test> & more")],
+            },
+        ];
+
+        assert_eq!(
+            format_deinflections(&entry, DefinitionFormat::Html),
+            "<ul style=\"text-align: left;\"><li>past participle</li><li>polite → past &lt;test&gt; &amp; more</li></ul>"
+        );
+        assert_eq!(
+            format_deinflections(&entry, DefinitionFormat::PlainText),
+            "past participle, polite → past <test> & more"
+        );
+    }
+
+    #[test]
+    fn build_note_and_overwrite_populate_deinflections_field() {
+        use super::*;
+        use crate::models::dictionary::{TermDictionaryEntry, TermHeadword};
+        use anki_direct::model::{FullModelDetails, ModelStyling, ModelTemplates};
+        use deinflector::transformer::{
+            InflectionRule, InflectionRuleChainCandidate, InflectionSource,
+        };
+        use indexmap::IndexMap;
+        use yomichan_importer::dictionary_database::TermSourceMatchSource;
+
+        let base = std::env::temp_dir().join(format!("yomichan_deinf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("deinf_test.ycd");
+        let ycd = Yomichan::new(&db_path).unwrap();
+
+        {
+            let opts_ptr = ycd.options();
+            let opts = opts_ptr.read();
+            let mut global_anki = opts.anki().write();
+            let mut models = IndexMap::new();
+            models.insert(
+                "aramrw".to_string(),
+                FullModelDetails {
+                    name: "aramrw".to_string(),
+                    fields: vec![
+                        "wordDictionaryForm".to_string(),
+                        "sentence".to_string(),
+                        "deinflections".to_string(),
+                    ],
+                    templates: ModelTemplates {
+                        inner: IndexMap::new(),
+                    },
+                    styling: ModelStyling {
+                        css: String::new(),
+                        is_cloze: false,
+                    },
+                },
+            );
+            *global_anki.note_models_map_mut() = models.into();
+            let mut decks = IndexMap::new();
+            decks.insert("Default".to_string(), None);
+            *global_anki.decks_map_mut() = decks.into();
+        }
+
+        let anki = ycd.anki();
+        anki.select_deck(0).unwrap();
+        anki.select_model(0).unwrap();
+        anki.set_field_mappings(&[
+            FieldIndex::Term(0),
+            FieldIndex::Sentence(1),
+            FieldIndex::Deinflections(2),
+        ])
+        .unwrap();
+
+        let make_entry = |candidates: Vec<InflectionRuleChainCandidate>| TermDictionaryEntry {
+            entry_type: TermSourceMatchSource::Term,
+            is_primary: true,
+            text_processor_rule_chain_candidates: Vec::new(),
+            inflection_rule_chain_candidates: candidates,
+            score: 0,
+            frequency_order: 0,
+            dictionary_alias: String::new(),
+            dictionary_index: 0,
+            source_term_exact_match_count: 1,
+            match_primary_reading: false,
+            max_original_text_length: 11,
+            headwords: vec![TermHeadword {
+                index: 0,
+                term: "verängstigen".to_string(),
+                reading: String::new(),
+                sources: Vec::new(),
+                tags: Vec::new(),
+                word_classes: Vec::new(),
+            }],
+            definitions: Vec::new(),
+            pronunciations: Vec::new(),
+            frequencies: Vec::new(),
+        };
+
+        let empty_entry = make_entry(Vec::new());
+        let empty_note = anki
+            .build_note(&empty_entry, &NoteBuildOptions::default())
+            .unwrap();
+        let empty_json = serde_json::to_value(&empty_note).unwrap();
+        assert!(empty_json["fields"].get("deinflections").is_none());
+
+        let inflected_entry = make_entry(vec![
+            InflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: vec![InflectionRule {
+                    name: "past participle".to_string(),
+                    description: None,
+                }],
+            },
+            InflectionRuleChainCandidate {
+                source: InflectionSource::Algorithm,
+                inflection_rules: vec![InflectionRule {
+                    name: "second-person plural imperative".to_string(),
+                    description: None,
+                }],
+            },
+        ]);
+
+        let html_note = anki
+            .build_note(&inflected_entry, &NoteBuildOptions::default())
+            .unwrap();
+        let html_json = serde_json::to_value(&html_note).unwrap();
+        assert_eq!(
+            html_json["fields"]["deinflections"],
+            "<ul style=\"text-align: left;\"><li>past participle</li><li>second-person plural imperative</li></ul>"
+        );
+
+        let (payload, _) = anki
+            .build_overwrite_note_payload(
+                99,
+                &inflected_entry,
+                &NoteBuildOptions {
+                    definition_format: DefinitionFormat::PlainText,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fields = payload.unwrap()["note"]["fields"].clone();
+        assert_eq!(
+            fields["deinflections"],
+            "past participle, second-person plural imperative"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -917,6 +917,7 @@ pub enum AnkiField {
     SentenceAudio,
     Image,
     Frequency,
+    Deinflections,
 }
 
 /// Represents an index mapping for an Anki field.
@@ -931,6 +932,7 @@ pub enum FieldIndex {
     SentenceAudio(usize),
     Image(usize),
     Frequency(usize),
+    Deinflections(usize),
 }
 
 /// Defines Anki field types that correspond to a [DictionaryTermEntry] for making notes.
@@ -945,6 +947,7 @@ pub enum AnkiTermFieldType {
     SentenceAudio(String),
     Image(String),
     Frequency(String),
+    Deinflections(String),
 }
 
 #[cfg(feature = "anki")]
@@ -959,7 +962,8 @@ impl AnkiTermFieldType {
             | AnkiTermFieldType::TermAudio(name)
             | AnkiTermFieldType::SentenceAudio(name)
             | AnkiTermFieldType::Image(name)
-            | AnkiTermFieldType::Frequency(name) => name.as_str(),
+            | AnkiTermFieldType::Frequency(name)
+            | AnkiTermFieldType::Deinflections(name) => name.as_str(),
         }
     }
 
@@ -1036,6 +1040,7 @@ impl AnkiTermFieldType {
                 FieldIndex::SentenceAudio(i) => (i, AnkiTermFieldType::SentenceAudio),
                 FieldIndex::Image(i) => (i, AnkiTermFieldType::Image),
                 FieldIndex::Frequency(i) => (i, AnkiTermFieldType::Frequency),
+                FieldIndex::Deinflections(i) => (i, AnkiTermFieldType::Deinflections),
             };
 
             // 2. Use the index to look up the field name from the model.

@@ -1,7 +1,7 @@
 use crate::settings::core::{AudioOptions, AudioSourceOptions, AudioSourceType};
 use yomichanrs_audio::{
     AudioClient, AudioQueryOptions, AudioRequest, AudioResult, AudioSource, DownloadedAudio,
-    SourceResolution,
+    SourceResolution, effective_sources,
 };
 
 /// Converts a single [`AudioSourceOptions`] entry into a [`yomichanrs_audio::AudioSource`].
@@ -32,6 +32,13 @@ pub fn audio_sources_from_profile(opts: &AudioOptions) -> Vec<AudioSource> {
         .iter()
         .filter_map(audio_source_from_options)
         .collect()
+}
+
+/// Returns the effective ordered list of [`AudioSource`]s for `opts`, appending default
+/// built-in sources (`LanguagePod101`, `LinguaLibre`, `Wiktionary`) when enabled.
+pub fn effective_audio_sources_from_profile(opts: &AudioOptions) -> Vec<AudioSource> {
+    let configured = audio_sources_from_profile(opts);
+    effective_sources(&configured, opts.enable_default_audio_sources)
 }
 
 /// Resolves all candidate term audio entries for the given [`AudioOptions`] and `language`.
