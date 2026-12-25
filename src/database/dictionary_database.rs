@@ -4,13 +4,13 @@ use crate::translator::core::TagTargetItem;
 use yomichan_importer::dictionary_data::{TermMetaFreqDataMatchType, TermMetaModeType, TermMetaPitchData};
 use yomichan_importer::dictionary_database::{TermEntry, TermMetaPhoneticData};
 use yomichan_importer::dictionary_database::{TermSourceMatchSource, TermSourceMatchType};
-use yomichan_importer::structured_content::TermGlossaryGroupType;
+use yomichan_importer::structured_content::{TermGlossaryDeinflection, TermGlossaryGroupType};
 use serde_with::{serde_as, NoneAsEmptyString};
 
 use indexmap::{IndexMap, IndexSet};
 use native_model::{decode, native_model};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::sync::Arc;
 
 use log;
@@ -404,6 +404,20 @@ impl DictionaryDatabase {
         Self::try_new(path).expect("Failed to open or initialize SQLite database")
     }
 
+    /// Opens an existing SQLite dictionary database strictly read-only without running
+    /// schema creation or changing journal mode, allowing safe concurrent reads alongside
+    /// a running `yomichan-app` instance.
+    pub fn try_open_read_only(path: impl AsRef<Path>) -> Result<Self, Box<DictionaryDatabaseError>> {
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
     fn setup_tables(&self) -> Result<(), rusqlite::Error> {
         self.conn.lock().execute_batch(
             "
@@ -765,6 +779,103 @@ impl DictionaryDatabase {
         Ok(all_final_results)
     }
 
+    /// Queries `terms` by exact `expression` and returns deduplicated dictionary `non-lemma`
+    /// deinflection redirects as `(form_of, rules)` pairs.
+    ///
+    /// When `allowed_dictionaries` is `Some(set)`, rows from other dictionaries are skipped
+    /// before decoding their BLOB payloads.
+    pub fn find_deinflection_forms(
+        &self,
+        expression: &str,
+        allowed_dictionaries: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<(String, Vec<String>)>, Box<DictionaryDatabaseError>> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare_cached("SELECT dictionary, data FROM terms WHERE expression = ?")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut results = Vec::new();
+        let rows = stmt.query_map([expression], |row| {
+            let dict_str = row.get_ref(0)?.as_str()?;
+            if let Some(allowed) = allowed_dictionaries {
+                if !allowed.contains(dict_str) {
+                    return Ok(None);
+                }
+            }
+            let data: Vec<u8> = row.get(1)?;
+            decode::<DatabaseTermEntry>(data)
+                .map(|(entry, _)| Some(entry))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })
+        })?;
+        for row in rows {
+            let Some(entry) = row? else {
+                continue;
+            };
+            for def in entry.glossary {
+                if let TermGlossaryGroupType::Deinflection(TermGlossaryDeinflection {
+                    form_of,
+                    rules,
+                }) = def
+                {
+                    let form_of_str = form_of.to_string();
+                    let rules_vec: Vec<String> = rules.into_iter().map(|r| r.to_string()).collect();
+                    if !form_of_str.is_empty() && seen.insert((form_of_str.clone(), rules_vec.clone())) {
+                        results.push((form_of_str, rules_vec));
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Resolves enabled dictionaries with `use_deinflections = true` across all stored profiles
+    /// whose configured language matches `lang` (case-insensitively).
+    ///
+    /// Returns `Ok(None)` when no settings blob is stored or no matching profile enables any
+    /// deinflection dictionaries, allowing callers to fall back to searching all dictionaries.
+    pub fn deinflection_dictionaries_for_language(
+        &self,
+        lang: &str,
+    ) -> Result<Option<std::collections::HashSet<String>>, Box<DictionaryDatabaseError>> {
+        let Some(blob) = self.get_settings()? else {
+            return Ok(None);
+        };
+        let Ok(opts) = crate::settings::core::YomichanOptions::decode_settings_blob(&blob) else {
+            return Ok(None);
+        };
+        let mut dicts = std::collections::HashSet::new();
+        for profile_ptr in opts.profiles().values() {
+            let profile = profile_ptr.read();
+            if profile
+                .options()
+                .general()
+                .language
+                .eq_ignore_ascii_case(lang)
+            {
+                for (name, dict_opts) in profile.dictionaries() {
+                    if dict_opts.enabled && dict_opts.use_deinflections {
+                        let key = if dict_opts.name.is_empty() {
+                            name
+                        } else {
+                            &dict_opts.name
+                        };
+                        dicts.insert(key.clone());
+                    }
+                }
+            }
+        }
+        if dicts.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(dicts))
+        }
+    }
+
     pub fn find_terms_exact_bulk(
         &self,
         term_list: &[TermExactQueryRequest],
@@ -1098,5 +1209,102 @@ mod ycd {
                 panic!("Failed to decode DatabaseTermEntry: {:?}", e);
             }
         }
+    }
+
+    #[test]
+    fn read_only_find_deinflection_forms_respects_dictionary_filter() {
+        use crate::settings::core::{DictionaryOptions, YomichanOptions};
+        use native_model::encode;
+
+        let dir = std::env::temp_dir().join(format!("ycd_ro_deinf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.ycd");
+
+        {
+            let db = DictionaryDatabase::try_new(&db_path).unwrap();
+            let make_entry = |id: &str, dict: &str, form_of: &str, rules: &[&str]| {
+                DatabaseTermEntry {
+                    id: id.to_string(),
+                    expression: "criados".to_string(),
+                    reading: String::new(),
+                    expression_reverse: "sodairc".to_string(),
+                    reading_reverse: String::new(),
+                    definition_tags: Some("non-lemma".to_string()),
+                    tags: None,
+                    rules: "n".to_string(),
+                    score: 0,
+                    glossary: vec![TermGlossaryGroupType::Deinflection(
+                        TermGlossaryDeinflection {
+                            form_of: form_of.into(),
+                            rules: rules.iter().map(|r| (*r).into()).collect(),
+                        },
+                    )],
+                    sequence: Some(0),
+                    term_tags: None,
+                    dictionary: dict.to_string(),
+                    file_path: String::new(),
+                }
+            };
+            let e1 = make_entry("id1", "wty-es-en", "criada", &["plural", "masculine"]);
+            let e2 = make_entry("id2", "other-dict", "other_target", &["plural"]);
+            let conn = db.conn.lock();
+            for entry in [&e1, &e2] {
+                let blob = encode(entry).unwrap();
+                conn.execute(
+                    "INSERT INTO terms (id, expression, reading, expression_reverse, reading_reverse, sequence, dictionary, data)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        entry.id,
+                        entry.expression,
+                        entry.reading,
+                        entry.expression_reverse,
+                        entry.reading_reverse,
+                        entry.sequence.unwrap_or(0) as i64,
+                        entry.dictionary,
+                        blob,
+                    ],
+                )
+                .unwrap();
+            }
+            drop(conn);
+
+            let mut opts = YomichanOptions::new();
+            {
+                let pf = opts.get_current_profile().unwrap();
+                let mut pf_guard = pf.write();
+                pf_guard.set_language("es");
+                pf_guard.dictionaries_mut().insert(
+                    "wty-es-en".to_string(),
+                    DictionaryOptions::new("wty-es-en".to_string()),
+                );
+            }
+            let blob = opts.encode_json().unwrap();
+            db.set_settings(&blob).unwrap();
+        }
+
+        let ro_db = DictionaryDatabase::try_open_read_only(&db_path).unwrap();
+        let es_dicts = ro_db.deinflection_dictionaries_for_language("es").unwrap();
+        assert_eq!(
+            es_dicts.as_ref().map(|s| s.contains("wty-es-en")),
+            Some(true)
+        );
+        let de_dicts = ro_db.deinflection_dictionaries_for_language("de").unwrap();
+        assert!(de_dicts.is_none());
+
+        let filtered = ro_db
+            .find_deinflection_forms("criados", es_dicts.as_ref())
+            .unwrap();
+        assert_eq!(
+            filtered,
+            vec![(
+                "criada".to_string(),
+                vec!["plural".to_string(), "masculine".to_string()]
+            )]
+        );
+
+        let unfiltered = ro_db.find_deinflection_forms("criados", None).unwrap();
+        assert_eq!(unfiltered.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
