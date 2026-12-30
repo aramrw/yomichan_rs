@@ -1,6 +1,4 @@
-# `yomichan_rs`
-
-[![Crates.io](https://img.shields.io/crates/v/yomichan_rs.svg)](https://crates.io/crates/yomichan_rs)
+# [yomichan_rs](https://crates.io/crates/yomichan_rs) [![Crates.io](https://img.shields.io/crates/v/yomichan_rs.svg)](https://crates.io/crates/yomichan_rs)
 
 A fast, thread-safe Rust dictionary lookup, deinflection, text scanning, term audio, and Anki integration engine modeled after [Yomitan](https://github.com/yomidevs/yomitan).
 

@@ -3,7 +3,7 @@ name = "yomichan_rs"
 authors = ["aramrw"]
 description = "A Rust implementation of Yomitan's dictionary lookup, deinflection, text scanning, and Anki integration engine"
 repository = "https://github.com/aramrw/yomichan_rs"
-version = "0.0.14"
+version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 exclude = ["tests", "docs", "benches", ".code-graph", "BOTTLENECKS.md", "debug_decode.rs", "tests.sh"]
@@ -11,9 +11,9 @@ keywords = ["yomichan", "yomitan", "yomichan_rs", "language"]
 
 [dependencies]
 # custom crates
-deinflector = { version = "0.0.13", path = "../deinflector" }
-yomichan_importer = { version = "0.0.3", path = "../importer", features = ["full", "trace"] }
-anki_direct = { version = "0.1.1", path = "../anki_direct", features = [
+deinflector = { version = "0.0.14", path = "../deinflector" }
+yomichan_importer = { version = "0.0.4", path = "../importer", features = ["full", "trace"] }
+anki_direct = { version = "0.2.0", path = "../anki_direct", features = [
 	"cache",
 ], optional = true }
 yomichanrs_audio = { version = "0.1.0", path = "../yomichanrs_audio", optional = true }
