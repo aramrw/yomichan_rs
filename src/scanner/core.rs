@@ -139,10 +139,67 @@ pub struct TermSearchResultsSegment {
 
 pub struct SentenceParser {}
 impl SentenceParser {
+    fn is_separated_prefix_only(entry: &TermDictionaryEntry) -> bool {
+        !entry.inflection_rule_chain_candidates.is_empty()
+            && entry
+                .inflection_rule_chain_candidates
+                .iter()
+                .all(|cand| cand.inflection_rules.iter().any(|r| r.name == "separated prefix"))
+    }
+
+    fn is_separated_prefix_clause_end(after: &str, matched_span: &str) -> bool {
+        let trimmed = after.trim_start();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let first_char = trimmed.chars().next().unwrap();
+        if matches!(
+            first_char,
+            ',' | '.' | '!' | '?' | ';' | ':' | '—' | '–' | ')' | ']' | '"' | '„' | '“'
+                | '\n' | '\r'
+        ) {
+            return true;
+        }
+        let leading_word: String = trimmed
+            .chars()
+            .take_while(|c| c.is_alphabetic())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if matches!(
+            leading_word.as_str(),
+            "und" | "oder" | "aber" | "denn" | "sondern" | "weil" | "dass" | "daß" | "obwohl"
+                | "wenn" | "als"
+        ) {
+            return true;
+        }
+        if leading_word == "zu" && !matched_span.ends_with(" zu") {
+            return true;
+        }
+        false
+    }
+
+    fn push_unique_entries(
+        out: &mut Vec<TermDictionaryEntry>,
+        seen_entries: &mut FastHashSet<(String, String)>,
+        entries: &[TermDictionaryEntry],
+    ) {
+        for entry in entries {
+            if let (Some(headword), Some(definition)) =
+                (entry.headwords.first(), entry.definitions.first())
+            {
+                let key = (headword.term.clone(), definition.id.clone());
+                if seen_entries.insert(key) {
+                    out.push(entry.clone());
+                }
+            }
+        }
+    }
+
     /// Parses the flat list of dictionary entries from `TermSearchResults`
     /// into a structured `Vec<TermSearchResultsSegment>` using a "longest match" algorithm.
     ///
-    /// This is the "frontend" logic that constructs the clickable sentence view.
+    /// Separated-prefix verb matches are validated against the following clause boundary and
+    /// attached to their leading verb token instead of fusing intervening words into one chip.
     ///
     /// # Arguments
     /// * `results` - The output from `TextScanner::_search_internal`.
@@ -158,22 +215,44 @@ impl SentenceParser {
         }
 
         let mut grouped_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
+        let mut separated_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
         for entry in results.dictionary_entries {
             if let Some(source) = Self::find_primary_source(&entry) {
-                grouped_by_source
-                    .entry(source.original_text.clone())
-                    .or_default()
-                    .push(entry);
+                let key = source.original_text.clone();
+                if Self::is_separated_prefix_only(&entry) {
+                    separated_by_source.entry(key).or_default().push(entry);
+                } else {
+                    grouped_by_source.entry(key).or_default().push(entry);
+                }
             }
         }
 
         let sentence_text = &results.sentence.text;
         let mut parsed_sentence: Vec<SearchSegment> = Vec::new();
-        let mut char_indices: Vec<(usize, char)> = sentence_text.char_indices().collect();
+        let char_indices: Vec<(usize, char)> = sentence_text.char_indices().collect();
         let mut current_idx = 0;
 
         let mut match_keys: Vec<_> = grouped_by_source.keys().cloned().collect();
         match_keys.sort_by_key(|b| std::cmp::Reverse(b.len()));
+
+        let collect_valid_separated = |remaining_text: &str, verb_token: &str| {
+            let mut matched = Vec::new();
+            for (sep_key, entries) in &separated_by_source {
+                let Some((sep_verb, _)) = sep_key.split_once(' ') else {
+                    continue;
+                };
+                if sep_verb == verb_token
+                    && remaining_text.starts_with(sep_key.as_str())
+                    && Self::is_separated_prefix_clause_end(
+                        &remaining_text[sep_key.len()..],
+                        sep_key,
+                    )
+                {
+                    matched.extend(entries.iter().cloned());
+                }
+            }
+            matched
+        };
 
         while current_idx < char_indices.len() {
             let start_byte = char_indices[current_idx].0;
@@ -185,22 +264,14 @@ impl SentenceParser {
 
             if let Some(found_key) = best_match {
                 let entries_for_key = grouped_by_source.get(found_key).unwrap();
-
                 let mut seen_entries = FastHashSet::default();
-                let unique_entries: Vec<TermDictionaryEntry> = entries_for_key
-                    .iter()
-                    .filter(|entry| {
-                        if let (Some(headword), Some(definition)) =
-                            (entry.headwords.first(), entry.definitions.first())
-                        {
-                            let key = (headword.term.clone(), definition.id.clone());
-                            seen_entries.insert(key)
-                        } else {
-                            false
-                        }
-                    })
-                    .cloned()
-                    .collect();
+                let mut unique_entries = Vec::with_capacity(entries_for_key.len());
+                Self::push_unique_entries(&mut unique_entries, &mut seen_entries, entries_for_key);
+
+                let sep_entries = collect_valid_separated(remaining_text, found_key);
+                if !sep_entries.is_empty() {
+                    Self::push_unique_entries(&mut unique_entries, &mut seen_entries, &sep_entries);
+                }
 
                 parsed_sentence.push(SearchSegment {
                     text: found_key.clone(),
@@ -209,6 +280,26 @@ impl SentenceParser {
 
                 let chars_to_skip = found_key.chars().count();
                 current_idx += chars_to_skip;
+            } else if let Some(verb_word) = separated_by_source.keys().find_map(|sep_key| {
+                let (verb, _) = sep_key.split_once(' ')?;
+                (remaining_text.starts_with(sep_key.as_str())
+                    && Self::is_separated_prefix_clause_end(
+                        &remaining_text[sep_key.len()..],
+                        sep_key,
+                    ))
+                .then_some(verb)
+            }) {
+                let sep_entries = collect_valid_separated(remaining_text, verb_word);
+                let mut seen_entries = FastHashSet::default();
+                let mut unique_entries = Vec::with_capacity(sep_entries.len());
+                Self::push_unique_entries(&mut unique_entries, &mut seen_entries, &sep_entries);
+
+                parsed_sentence.push(SearchSegment {
+                    text: verb_word.to_string(),
+                    entries: unique_entries,
+                });
+
+                current_idx += verb_word.chars().count();
             } else {
                 let char_str = char_indices[current_idx].1.to_string();
                 parsed_sentence.push(SearchSegment {
@@ -228,9 +319,20 @@ impl SentenceParser {
             return None;
         }
 
+        let sentence_text = &results.sentence.text;
         let mut grouped_by_source = FastIndexMap::<String, Vec<TermDictionaryEntry>>::default();
         for entry in results.dictionary_entries {
             if let Some(source) = Self::find_primary_source(&entry) {
+                if Self::is_separated_prefix_only(&entry) {
+                    if !sentence_text.starts_with(source.original_text.as_str())
+                        || !Self::is_separated_prefix_clause_end(
+                            &sentence_text[source.original_text.len()..],
+                            &source.original_text,
+                        )
+                    {
+                        continue;
+                    }
+                }
                 grouped_by_source
                     .entry(source.original_text.clone())
                     .or_default()
@@ -238,7 +340,6 @@ impl SentenceParser {
             }
         }
 
-        let sentence_text = &results.sentence.text;
         let best_key = grouped_by_source
             .keys()
             .filter(|key| sentence_text.starts_with(key.as_str()))
@@ -248,16 +349,7 @@ impl SentenceParser {
         let entries_for_key = grouped_by_source.swap_remove(&best_key)?;
         let mut seen_entries = FastHashSet::default();
         let mut unique_entries = Vec::with_capacity(entries_for_key.len());
-        for entry in entries_for_key {
-            if let (Some(headword), Some(definition)) =
-                (entry.headwords.first(), entry.definitions.first())
-            {
-                let key = (headword.term.clone(), definition.id.clone());
-                if seen_entries.insert(key) {
-                    unique_entries.push(entry);
-                }
-            }
-        }
+        Self::push_unique_entries(&mut unique_entries, &mut seen_entries, &entries_for_key);
 
         if unique_entries.is_empty() {
             return None;
@@ -779,6 +871,91 @@ mod textscanner {
         assert_eq!(seg.entries.len(), 2);
         assert_eq!(seg.entries[0].definitions[0].id, "d2");
         assert_eq!(seg.entries[1].definitions[0].id, "d3");
+    }
+
+    fn dummy_separated_prefix_entry(
+        original_text: &str,
+        term: &str,
+        def_id: &str,
+    ) -> TermDictionaryEntry {
+        use deinflector::transformer::{
+            InflectionRule, InflectionRuleChainCandidate, InflectionSource,
+        };
+        let mut entry = dummy_entry(original_text, term, def_id);
+        entry.inflection_rule_chain_candidates = vec![InflectionRuleChainCandidate {
+            source: InflectionSource::Algorithm,
+            inflection_rules: vec![InflectionRule {
+                name: "separated prefix".to_string(),
+                description: None,
+            }],
+        }];
+        entry
+    }
+
+    #[test]
+    fn parse_to_structured_keeps_inner_words_clickable_for_separated_prefix() {
+        let results = TermSearchResults {
+            dictionary_entries: vec![
+                dummy_entry("Ich", "ich", "d_ich"),
+                dummy_entry("mache", "machen", "d_machen"),
+                dummy_separated_prefix_entry("mache die Tür auf", "aufmachen", "d_aufmachen"),
+                dummy_entry("die", "der", "d_die"),
+                dummy_entry("Tür", "Tür", "d_tur"),
+                dummy_entry("auf", "auf", "d_auf"),
+            ],
+            sentence: Sentence {
+                text: "Ich mache die Tür auf.".to_string(),
+                offset: 0,
+            },
+        };
+
+        let segments = SentenceParser::parse_to_structured(results);
+        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+        assert!(texts.contains(&"Ich"));
+        assert!(texts.contains(&"mache"));
+        assert!(texts.contains(&"die"));
+        assert!(texts.contains(&"Tür"));
+        assert!(texts.contains(&"auf"));
+        assert!(!texts.iter().any(|t| *t == "mache die Tür auf"));
+
+        let mache_seg = segments.iter().find(|s| s.text == "mache").unwrap();
+        let mache_terms: Vec<&str> = mache_seg
+            .entries
+            .iter()
+            .filter_map(|e| e.headwords.first().map(|h| h.term.as_str()))
+            .collect();
+        assert!(mache_terms.contains(&"machen"));
+        assert!(mache_terms.contains(&"aufmachen"));
+    }
+
+    #[test]
+    fn parse_to_structured_and_first_segment_reject_mid_phrase_separated_prefix() {
+        let make_results = || TermSearchResults {
+            dictionary_entries: vec![
+                dummy_entry("habe", "haben", "d_haben"),
+                dummy_separated_prefix_entry("habe mich zu", "zuhaben", "d_zuhaben"),
+                dummy_entry("mich", "ich", "d_mich"),
+                dummy_entry("zu", "zu", "d_zu"),
+                dummy_entry("treffen", "treffen", "d_treffen"),
+            ],
+            sentence: Sentence {
+                text: "habe mich zu treffen.".to_string(),
+                offset: 0,
+            },
+        };
+
+        let segments = SentenceParser::parse_to_structured(make_results());
+        let habe_seg = segments.iter().find(|s| s.text == "habe").unwrap();
+        let habe_terms: Vec<&str> = habe_seg
+            .entries
+            .iter()
+            .filter_map(|e| e.headwords.first().map(|h| h.term.as_str()))
+            .collect();
+        assert_eq!(habe_terms, vec!["haben"]);
+
+        let first = SentenceParser::parse_first_segment(make_results()).expect("expected segment");
+        assert_eq!(first.text, "habe");
+        assert_eq!(first.entries[0].headwords[0].term, "haben");
     }
 
     #[test]
