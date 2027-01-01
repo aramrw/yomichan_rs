@@ -75,6 +75,8 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 [[package]]
 name = "anki_direct"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4ceb840c033dce0ad6872b142bbbe1c659204af96a867ae89db0c1f86e03c7e"
 dependencies = [
  "base64 0.22.1",
  "derive-where",
