@@ -74,7 +74,7 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "anki_direct"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "derive-where",
@@ -721,7 +721,7 @@ checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
 
 [[package]]
 name = "deinflector"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "compact_str",
  "criterion",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "yomichan_rs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anki_direct",
  "better_default",
@@ -3816,15 +3816,15 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
- "yomichanrs-audio",
- "yomichanrs-importer",
- "yomichanrs-models",
+ "yomichanrs_audio",
+ "yomichanrs_importer",
+ "yomichanrs_models",
  "zip",
 ]
 
 [[package]]
-name = "yomichanrs-audio"
-version = "0.1.0"
+name = "yomichanrs_audio"
+version = "0.1.1"
 dependencies = [
  "html5ever",
  "markup5ever_rcdom",
@@ -3836,7 +3836,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "yomichanrs-cli"
+name = "yomichanrs_cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -3849,11 +3849,11 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yomichan_rs",
- "yomichanrs-importer",
+ "yomichanrs_importer",
 ]
 
 [[package]]
-name = "yomichanrs-importer"
+name = "yomichanrs_importer"
 version = "0.1.0"
 dependencies = [
  "better_default",
@@ -3885,7 +3885,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "yomichanrs-models"
+name = "yomichanrs_models"
 version = "0.1.0"
 dependencies = [
  "compact_str",
@@ -3893,7 +3893,7 @@ dependencies = [
  "indexmap 2.15.0",
  "serde",
  "smallvec",
- "yomichanrs-importer",
+ "yomichanrs_importer",
 ]
 
 [[package]]

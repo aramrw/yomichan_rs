@@ -1,9 +1,10 @@
 [package]
 name = "yomichan_rs"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "../../README.md"
 description = "A Rust implementation of Yomitan's dictionary lookup, deinflection, text scanning, and Anki integration engine"
 license = "GPL-3.0-or-later"
 exclude = ["tests", "docs", "benches", ".code-graph", "BOTTLENECKS.md", "debug_decode.rs", "tests.sh"]
@@ -11,10 +12,10 @@ keywords = ["yomichan", "yomitan", "yomichan_rs", "language"]
 
 [dependencies]
 deinflector.workspace = true
-yomichanrs-importer = { workspace = true, features = ["full", "trace"] }
-yomichanrs-models.workspace = true
-anki_direct = { version = "0.2.0", features = ["cache"], optional = true }
-yomichanrs-audio = { workspace = true, optional = true }
+yomichanrs_importer = { workspace = true, features = ["full", "trace"] }
+yomichanrs_models.workspace = true
+anki_direct = { version = "0.2.1", features = ["cache"], optional = true }
+yomichanrs_audio = { workspace = true, optional = true }
 
 serde = { version = "1.0", features = ["rc"] }
 serde_json.workspace = true
@@ -62,7 +63,7 @@ harness = false
 [features]
 default = []
 anki = ["dep:anki_direct"]
-audio = ["dep:yomichanrs-audio"]
+audio = ["dep:yomichanrs_audio"]
 pprof = ["dep:pprof"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

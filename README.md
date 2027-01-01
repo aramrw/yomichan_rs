@@ -11,16 +11,18 @@ Use `yomichan_rs` for the full engine, or pull in only the standalone crate you 
 | Crate | Path | Role | License |
 | :--- | :--- | :--- | :--- |
 | **`deinflector`** | [`crates/deinflector/`](crates/deinflector/) | Multi-language deinflection & text preprocessors (`ja`, `es`, `en`, `de`, `zh`) | `MIT` |
-| **`yomichanrs-importer`** | [`crates/importer/`](crates/importer/) | Fast Yomitan `.zip` / folder archive parser & streaming batch importer | `MIT` |
-| **`yomichanrs-models`** | [`crates/models/`](crates/models/) | Pure `serde` output models & UTF-8 hover-slice helpers (zero SQLite, zero HTTP) | `MIT` |
-| **`yomichanrs-audio`** | [`crates/audio/`](crates/audio/) | Synchronous term audio resolver/downloader (`rustls-tls`) | `GPL-3.0-or-later` |
+| **`yomichanrs_importer`** | [`crates/importer/`](crates/importer/) | Fast Yomitan `.zip` / folder archive parser & streaming batch importer | `MIT` |
+| **`yomichanrs_models`** | [`crates/models/`](crates/models/) | Pure `serde` output models & UTF-8 hover-slice helpers (zero SQLite, zero HTTP) | `MIT` |
+| **`yomichanrs_audio`** | [`crates/audio/`](crates/audio/) | Synchronous term audio resolver/downloader (`rustls-tls`) | `GPL-3.0-or-later` |
 | **`yomichan_rs`** | [`crates/yomichan_rs/`](crates/yomichan_rs/) | Core SQLite (`.ycd`) dictionary engine, scanner, translator, settings & optional `anki`/`audio` | `GPL-3.0-or-later` |
-| **`yomichanrs-cli`** | [`crates/cli/`](crates/cli/) | CLI for dictionary management, lookups, and Anki note generation | `GPL-3.0-or-later` |
+| **`yomichanrs_cli`** | [`crates/cli/`](crates/cli/) | CLI for dictionary management, lookups, and Anki note generation | `GPL-3.0-or-later` |
 
 ## Installing the CLI
 
 ```sh
-cargo install --git https://github.com/aramrw/yomichan_rs yomichanrs-cli
+cargo install yomichanrs_cli
+# Or bleeding edge:
+cargo install --git https://github.com/aramrw/yomichan_rs yomichanrs_cli
 ```
 
 ## Using as a Library
@@ -29,7 +31,7 @@ Add the full engine (stable Rust):
 
 ```toml
 [dependencies]
-yomichan_rs = { git = "https://github.com/aramrw/yomichan_rs" }
+yomichan_rs = "0.2"
 # Optional batteries: features = ["anki", "audio"]
 ```
 
@@ -37,10 +39,10 @@ Or depend on just a single companion crate:
 
 ```toml
 [dependencies]
-deinflector = { git = "https://github.com/aramrw/yomichan_rs" }
-yomichanrs-importer = { git = "https://github.com/aramrw/yomichan_rs", features = ["full"] }
-yomichanrs-models = { git = "https://github.com/aramrw/yomichan_rs" }
-yomichanrs-audio = { git = "https://github.com/aramrw/yomichan_rs" }
+deinflector = "0.0.15"
+yomichanrs_importer = { version = "0.1", features = ["full"] }
+yomichanrs_models = "0.1"
+yomichanrs_audio = "0.1"
 ```
 
 ### Cargo Feature Flags (`yomichan_rs`)

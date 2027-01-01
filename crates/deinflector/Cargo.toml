@@ -1,7 +1,7 @@
 [package]
 name = "deinflector"
 authors = ["aramrw"]
-version = "0.0.14"
+version = "0.0.15"
 description = "Attempts to be a 1 to 1 reimplementation of Yomitan's MultiLanguageTransformer."
 edition = "2021"
 repository = "https://github.com/aramrw/yomichan_rs"

@@ -16,11 +16,11 @@ edition = "2021"
 
 [workspace.dependencies]
 # Internal workspace crates
-deinflector = { version = "0.0.14", path = "crates/deinflector" }
-yomichanrs-importer = { version = "0.1.0", path = "crates/importer" }
-yomichanrs-models = { version = "0.1.0", path = "crates/models" }
-yomichanrs-audio = { version = "0.1.0", path = "crates/audio" }
-yomichan_rs = { version = "0.1.0", path = "crates/yomichan_rs" }
+deinflector = { version = "0.0.15", path = "crates/deinflector" }
+yomichanrs_importer = { version = "0.1.0", path = "crates/importer" }
+yomichanrs_models = { version = "0.1.0", path = "crates/models" }
+yomichanrs_audio = { version = "0.1.1", path = "crates/audio" }
+yomichan_rs = { version = "0.2.0", path = "crates/yomichan_rs" }
 
 # Shared external crates
 serde = { version = "1.0", features = ["derive"] }

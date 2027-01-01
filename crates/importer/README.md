@@ -1,4 +1,4 @@
-# `yomichanrs-importer`
+# `yomichanrs_importer`
 
 A fast pure-Rust Yomichan/Yomitan dictionary archive deserializer (`.zip` or extracted folder), part of the [`yomichan_rs`](https://github.com/aramrw/yomichan_rs) workspace.
 
@@ -12,7 +12,7 @@ A fast pure-Rust Yomichan/Yomitan dictionary archive deserializer (`.zip` or ext
 
 ```toml
 [dependencies]
-yomichanrs-importer = { git = "https://github.com/aramrw/yomichan_rs", features = ["full"] }
+yomichanrs_importer = { version = "0.1", features = ["full"] }
 ```
 
 ### Load entire dictionary

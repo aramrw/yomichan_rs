@@ -1,6 +1,6 @@
 [package]
-name = "yomichanrs-audio"
-version = "0.1.0"
+name = "yomichanrs_audio"
+version = "0.1.1"
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
