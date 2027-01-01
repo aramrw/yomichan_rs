@@ -1,0 +1,17 @@
+[package]
+name = "yomichanrs-audio"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+description = "Synchronous, stateless term audio resolution and downloading matching Yomitan's audio sources"
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"

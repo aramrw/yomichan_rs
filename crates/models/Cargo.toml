@@ -1,0 +1,16 @@
+[package]
+name = "yomichanrs-models"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT"
+description = "Pure serde output data models and UTF-8 hover-slice helpers for yomichan_rs (zero SQLite, zero HTTP)"
+
+[dependencies]
+deinflector.workspace = true
+yomichanrs-importer.workspace = true
+serde.workspace = true
+indexmap.workspace = true
+compact_str.workspace = true
+smallvec.workspace = true

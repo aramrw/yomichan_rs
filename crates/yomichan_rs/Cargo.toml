@@ -1,0 +1,69 @@
+[package]
+name = "yomichan_rs"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "A Rust implementation of Yomitan's dictionary lookup, deinflection, text scanning, and Anki integration engine"
+license = "GPL-3.0-or-later"
+exclude = ["tests", "docs", "benches", ".code-graph", "BOTTLENECKS.md", "debug_decode.rs", "tests.sh"]
+keywords = ["yomichan", "yomitan", "yomichan_rs", "language"]
+
+[dependencies]
+deinflector.workspace = true
+yomichanrs-importer = { workspace = true, features = ["full", "trace"] }
+yomichanrs-models.workspace = true
+anki_direct = { version = "0.2.0", features = ["cache"], optional = true }
+yomichanrs-audio = { workspace = true, optional = true }
+
+serde = { version = "1.0", features = ["rc"] }
+serde_json.workspace = true
+thiserror.workspace = true
+native_model = { version = "0.6.2", features = [
+    "rmp_serde_1_3",
+    "postcard_1_0",
+] }
+zip = { version = "2.1.3", default-features = false, features = ["deflate"] }
+chrono.workspace = true
+rayon = "1.10.0"
+uuid.workspace = true
+derive_more = { version = "1.0.0", features = [
+    "debug",
+    "from",
+    "deref",
+    "deref_mut",
+] }
+indexmap.workspace = true
+rusqlite.workspace = true
+fancy-regex.workspace = true
+getset = "0.1.6"
+serde_with = "3.13.0"
+url.workspace = true
+better_default = "1.0.5"
+parking_lot.workspace = true
+tracing.workspace = true
+log = "0.4"
+compact_str.workspace = true
+postcard = { version = "1.1.3", features = ["use-std"] }
+rapidhash.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+pretty_assertions = "1.4.1"
+scopeguard = "1.2.0"
+tracing-test = "0.2.5"
+tracing-subscriber = "0.3.19"
+
+[[bench]]
+name = "translator_bench"
+harness = false
+
+[features]
+default = []
+anki = ["dep:anki_direct"]
+audio = ["dep:yomichanrs-audio"]
+pprof = ["dep:pprof"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+pprof = { version = "0.13", features = ["flamegraph"], optional = true }

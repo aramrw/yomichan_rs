@@ -1,12 +1,13 @@
 /target
 *.svg
 *.yc
-tests/yomichan_rs/*
-tests/test_dicts/wty*
+crates/yomichan_rs/tests/yomichan_rs/*
+crates/yomichan_rs/tests/test_dicts/wty*
+crates/importer/dictionaries/
 db.ycd
 GEMINI.md
 *.txt
 .worktrees/
+.DS_Store
 *DS_STORE
 *.zip
-.worktrees/

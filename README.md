@@ -1,31 +1,55 @@
-# [yomichan_rs](https://crates.io/crates/yomichan_rs) [![Crates.io](https://img.shields.io/crates/v/yomichan_rs.svg)](https://crates.io/crates/yomichan_rs)
+# `yomichan_rs`
 
-A fast, thread-safe Rust dictionary lookup, deinflection, text scanning, term audio, and Anki integration engine modeled after [Yomitan](https://github.com/yomidevs/yomitan).
+A fast, modular Rust workspace for Yomitan-compatible dictionary lookup, deinflection, archive importing, term audio, text scanning, and Anki integration — **100% stable Rust**.
 
-> [!NOTE]
-> `yomichan_rs` is licensed under `GPL-3.0-or-later`. Standalone lower-level crates (`deinflector`, `yomichan_importer`, `anki_direct`) are `MIT`-licensed.
+Created and maintained by [@aramrw](https://github.com/aramrw).
 
-## Features
+## Workspace Crates
 
-- **Streaming Dictionary Importing:** Parse Yomitan `.zip` archives or extracted dictionary folders (`index`, `tags`, `term`, `term_meta`, `kanji`, `kanji_meta`) directly into SQLite (`.ycd`) with progress callbacks.
-- **Multi-Language Deinflection:** Japanese, Spanish, English, German, and Chinese/Cantonese via [`deinflector`](https://github.com/aramrw/deinflector).
-- **Fast Lookup Modes:**
-  - `Yomichan::search(text)` — full-sentence longest-match segmentation (`SearchResult { segments }`).
-  - `Yomichan::search_first(text)` — offset-0 longest-match lookup for minimal latency.
-  - `Yomichan::search_at_offset(text, byte_offset)` — hover lookup with UTF-8 boundary snapping and automatic word-start snapping for spaced scripts (`SearchResolution::Word`).
-- **Rich Glossary & Frequency Data:** HTML + raw `styles.css` definitions, plain-text extraction, pitch accent, IPA, and normalized term frequencies (`get_frequencies` / `get_frequencies_bulk`).
-- **Optional Term Audio (`audio` feature):** Resolve and download pronunciations from Lingua Libre, LanguagePod101, Wiktionary, Custom URL, and Custom JSON sources via `yomichanrs_audio`.
-- **Optional Anki Integration (`anki` feature):** Build, update, deduplicate, and query Anki notes via AnkiConnect (`anki_direct`).
+Use `yomichan_rs` for the full engine, or pull in only the standalone crate you need (Cargo only compiles what you depend on, even from git):
 
-## Cargo Feature Flags
+| Crate | Path | Role | License |
+| :--- | :--- | :--- | :--- |
+| **`deinflector`** | [`crates/deinflector/`](crates/deinflector/) | Multi-language deinflection & text preprocessors (`ja`, `es`, `en`, `de`, `zh`) | `MIT` |
+| **`yomichanrs-importer`** | [`crates/importer/`](crates/importer/) | Fast Yomitan `.zip` / folder archive parser & streaming batch importer | `MIT` |
+| **`yomichanrs-models`** | [`crates/models/`](crates/models/) | Pure `serde` output models & UTF-8 hover-slice helpers (zero SQLite, zero HTTP) | `MIT` |
+| **`yomichanrs-audio`** | [`crates/audio/`](crates/audio/) | Synchronous term audio resolver/downloader (`rustls-tls`) | `GPL-3.0-or-later` |
+| **`yomichan_rs`** | [`crates/yomichan_rs/`](crates/yomichan_rs/) | Core SQLite (`.ycd`) dictionary engine, scanner, translator, settings & optional `anki`/`audio` | `GPL-3.0-or-later` |
+| **`yomichanrs-cli`** | [`crates/cli/`](crates/cli/) | CLI for dictionary management, lookups, and Anki note generation | `GPL-3.0-or-later` |
+
+## Installing the CLI
+
+```sh
+cargo install --git https://github.com/aramrw/yomichan_rs yomichanrs-cli
+```
+
+## Using as a Library
+
+Add the full engine (stable Rust):
+
+```toml
+[dependencies]
+yomichan_rs = { git = "https://github.com/aramrw/yomichan_rs" }
+# Optional batteries: features = ["anki", "audio"]
+```
+
+Or depend on just a single companion crate:
+
+```toml
+[dependencies]
+deinflector = { git = "https://github.com/aramrw/yomichan_rs" }
+yomichanrs-importer = { git = "https://github.com/aramrw/yomichan_rs", features = ["full"] }
+yomichanrs-models = { git = "https://github.com/aramrw/yomichan_rs" }
+yomichanrs-audio = { git = "https://github.com/aramrw/yomichan_rs" }
+```
+
+### Cargo Feature Flags (`yomichan_rs`)
 
 | Feature | Default | Description |
 | :--- | :--- | :--- |
-| `anki` | Off | Enables `yomichan_rs::anki` (`AnkiService` / `DisplayAnki`) and `anki_direct` integration. |
+| `anki` | Off | Enables `yomichan_rs::anki` (`AnkiService` / `DisplayAnki`) via [`anki_direct`](https://github.com/aramrw/anki_direct). |
 | `audio` | Off | Enables `yomichan_rs::audio`, `Yomichan::resolve_term_audio`, and `Yomichan::download_term_audio`. |
 | `pprof` | Off | Enables optional flamegraph profiling in benchmarks/tests (Linux/macOS). |
-
-With default features disabled (`default-features = false`), `yomichan_rs` has zero HTTP client or Anki dependencies.
 
 ## Quick Start
 
@@ -67,58 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Optional Term Audio (`features = ["audio"]`)
-
-```rust,no_run
-use yomichan_rs::Yomichan;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ycd = Yomichan::new("path/to/db.ycd")?;
-    let resolutions = ycd.resolve_term_audio("食べる", "たべる")?;
-    println!("Resolved {} source(s)", resolutions.len());
-
-    let downloaded = ycd.download_term_audio("食べる", "たべる", None)?;
-    println!(
-        "Downloaded {} bytes ({})",
-        downloaded.data.len(),
-        downloaded.suggested_filename()
-    );
-    Ok(())
-}
-```
-
-## Optional Anki Integration (`features = ["anki"]`)
-
-```rust,no_run
-use yomichan_rs::Yomichan;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ycd = Yomichan::new("path/to/db.ycd")?;
-    let anki = ycd.anki();
-
-    anki.configure_note_creation_auto()?;
-    let res = ycd.search("日本語")?;
-    if let Some(entry) = res.segments.first().and_then(|s| s.entries.first()) {
-        anki.add_entry(entry, Some("日本語を勉強しています。"))?;
-    }
-    Ok(())
-}
-```
-
-## Benchmarks
-
-Two self-contained benchmark harnesses are included (no external dictionary files required):
-
-- **Criterion suite** ([`benches/translator_bench.rs`](benches/translator_bench.rs)): builds a synthetic 40,000-term `.ycd` database and measures `Merge`/`Group`/`Split`/`Simple` lookup modes, warm vs. cold `tag_cache`, hover vs. full-sentence segmentation, and 1-thread vs. 4-thread throughput.
-- **Latency & allocation report** ([`examples/perf_report.rs`](examples/perf_report.rs)): prints `p50`/`p95`/`p99` latency, `ops/sec`, heap `allocs/op`, and `KB/op`.
+## Development & Testing
 
 ```sh
-# Criterion benchmark suite
-cargo bench --bench translator_bench
-
-# Latency percentiles + heap allocation profile on synthetic 40k-term DB
-cargo run --release --example perf_report
-
-# Run perf_report against your own .ycd database
-YCD_BENCH_DB=/path/to/your.ycd YCD_BENCH_LANG=ja cargo run --release --example perf_report
+cargo +stable check --workspace --all-targets --all-features
+cargo +stable check -p yomichan_rs --no-default-features
+cargo +stable nextest run --workspace --all-features --status-level fail --final-status-level slow
+cargo +stable test --doc --workspace --all-features
 ```

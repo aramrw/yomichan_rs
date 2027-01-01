@@ -1,79 +1,43 @@
-[package]
-name = "yomichan_rs"
+[workspace]
+members = [
+    "crates/deinflector",
+    "crates/importer",
+    "crates/models",
+    "crates/audio",
+    "crates/yomichan_rs",
+    "crates/cli",
+]
+resolver = "2"
+
+[workspace.package]
 authors = ["aramrw"]
-description = "A Rust implementation of Yomitan's dictionary lookup, deinflection, text scanning, and Anki integration engine"
 repository = "https://github.com/aramrw/yomichan_rs"
-version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
-exclude = ["tests", "docs", "benches", ".code-graph", "BOTTLENECKS.md", "debug_decode.rs", "tests.sh"]
-keywords = ["yomichan", "yomitan", "yomichan_rs", "language"]
 
-[dependencies]
-# custom crates
-deinflector = { version = "0.0.14", path = "../deinflector" }
-yomichan_importer = { version = "0.0.4", path = "../importer", features = ["full", "trace"] }
-anki_direct = { version = "0.2.0", path = "../anki_direct", features = [
-	"cache",
-], optional = true }
-yomichanrs_audio = { version = "0.1.0", path = "../yomichanrs_audio", optional = true }
+[workspace.dependencies]
+# Internal workspace crates
+deinflector = { version = "0.0.14", path = "crates/deinflector" }
+yomichanrs-importer = { version = "0.1.0", path = "crates/importer" }
+yomichanrs-models = { version = "0.1.0", path = "crates/models" }
+yomichanrs-audio = { version = "0.1.0", path = "crates/audio" }
+yomichan_rs = { version = "0.1.0", path = "crates/yomichan_rs" }
 
-serde = { version = "1.0", features = ["rc"] }
+# Shared external crates
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.12"
-native_model = { version = "0.6.2", features = [
-	"rmp_serde_1_3",
-	"postcard_1_0",
-] }
-zip = { version = "2.1.3", default-features = false, features = ["deflate"] }
-chrono = { version = "0.4.38", features = ["serde"] }
-rayon = "1.10.0"
-uuid = { version = "1.10.0", features = ["v4", "v7", "fast-rng"] }
-derive_more = { version = "1.0.0", features = [
-	"debug",
-	"from",
-	"deref",
-	"deref_mut",
-] }
+anyhow = "1"
 indexmap = { version = "2.7.1", features = ["serde"] }
-rusqlite = { version = "0.33.0", features = ["bundled"] }
-fancy-regex = "0.14.0"
-getset = "0.1.6"
-serde_with = "3.13.0"
-url = "2.5.4"
-better_default = "1.0.5"
-parking_lot = { version = "0.12.4", features = [
-	"arc_lock",
-	"serde",
-	"send_guard",
-] }
-tracing = "0.1.41"
-
-log = "0.4"
-compact_str = { version = "0.9.0", features = ["serde"] }
-postcard = { version = "1.1.3", features = ["use-std"] }
-rapidhash = "4"
+compact_str = { version = "0.9", features = ["serde"] }
 smallvec = { version = "1", features = ["serde"] }
-
-[dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
-pretty_assertions = "1.4.1"
-scopeguard = "1.2.0"
-tracing-test = "0.2.5"
-tracing-subscriber = "0.3.19"
-
-[[bench]]
-name = "translator_bench"
-harness = false
-
-# https://www.reddit.com/r/rust/comments/gaeiwm/how_to_optionally_run_certain_tests/
-[features]
-default = []
-anki = ["dep:anki_direct"]
-audio = ["dep:yomichanrs_audio"]
-# tracing is now mandatory
-pprof = ["dep:pprof"]
-
-# pprof is linux/macos only
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-pprof = { version = "0.13", features = ["flamegraph"], optional = true }
+rapidhash = "4"
+parking_lot = { version = "0.12.4", features = ["arc_lock", "serde", "send_guard"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.33.0", features = ["bundled"] }
+uuid = { version = "1.10.0", features = ["v4", "v7", "fast-rng"] }
+chrono = { version = "0.4.38", features = ["serde"] }
+url = "2.5.4"
+fancy-regex = "0.14.0"
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

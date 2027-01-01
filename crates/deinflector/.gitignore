@@ -1,0 +1,6 @@
+/target
+# for windows copies
+*Copy.*
+*DS_Store
+*.DS_Store
+

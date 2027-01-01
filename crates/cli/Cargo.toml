@@ -1,0 +1,27 @@
+[package]
+name = "yomichanrs-cli"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+description = "Reusable CLI for yomichan_rs dictionary management, lookups, and Anki note generation"
+
+[[bin]]
+name = "yomichanrs-cli"
+path = "src/main.rs"
+
+[dependencies]
+yomichan_rs = { workspace = true, features = ["anki"] }
+deinflector.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+native_model = { version = "0.6.2", features = ["rmp_serde_1_3", "postcard_1_0"] }
+rusqlite.workspace = true
+uuid = { version = "1.10.0", features = ["v4", "fast-rng"] }
+yomichanrs-importer = { workspace = true, features = ["full", "trace"] }
